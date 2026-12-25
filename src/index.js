@@ -1,4 +1,3 @@
-
 import 'dotenv/config';
 import express from 'express';
 import pino from 'pino';
@@ -433,9 +432,9 @@ async function connectWhatsApp() {
 // ======================================================
 
 async function requestPairingCode(currentSocket, number) {
-  if (pairingRequested) return;
-  if (currentSocket !== sock) return;
-  if (currentSocket.user) return;
+  if (pairingRequested) return null;
+  if (currentSocket !== sock) return null;
+  if (currentSocket.user) return null;
 
   pairingRequested = true;
   pairingSocketId = currentSocket;
@@ -446,19 +445,42 @@ async function requestPairingCode(currentSocket, number) {
     const code = await currentSocket.requestPairingCode(number);
 
     if (currentSocket !== sock) {
-      throw new Error('A sessão mudou durante o pareamento.');
+      throw new Error('Sessão alterada durante o pareamento.');
     }
 
-    console.log('Código de pareamento aceito pelo WhatsApp.');
+    if (!code) {
+      throw new Error('WhatsApp não retornou um código.');
+    }
+
+    console.log('Código de pareamento recebido.');
 
     pairingResolve?.(code);
 
+    return code;
+
   } catch (error) {
+    const message = String(error?.message || error);
+
+    console.error('PAREAMENTO RECUSADO:', message);
+
     pairingRequested = false;
 
-    console.error('Falha no pedido de pareamento:', error);
+    if (
+      message.includes('rate-overlimit') ||
+      error?.data === 429
+    ) {
+      pairingReject?.(
+        new Error(
+          'WhatsApp aplicou limite de solicitações. Aguarde antes de tentar novamente.'
+        )
+      );
+
+      return null;
+    }
 
     pairingReject?.(error);
+
+    return null;
   }
 }
 
