@@ -1,6 +1,5 @@
 
 import 'dotenv/config';
-
 import express from 'express';
 import pino from 'pino';
 import fs from 'node:fs/promises';
@@ -28,17 +27,8 @@ const {
   makeCacheableSignalKeyStore
 } = baileys;
 
-if (typeof makeWASocket !== 'function') {
-  throw new Error('makeWASocket não encontrado.');
-}
-
-if (!BufferJSON || !initAuthCreds) {
-  throw new Error('Exports de autenticação do Baileys não encontrados.');
-}
-
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OWNER_ID = String(process.env.OWNER_TELEGRAM_ID || '');
-
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY =
   process.env.SUPABASE_SECRET_KEY ||
@@ -53,6 +43,14 @@ if (!TOKEN || !OWNER_ID) {
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
   throw new Error('Configure SUPABASE_URL e SUPABASE_SECRET_KEY.');
+}
+
+if (typeof makeWASocket !== 'function') {
+  throw new Error('Baileys makeWASocket não encontrado.');
+}
+
+if (!BufferJSON || !initAuthCreds) {
+  throw new Error('Baileys não disponibilizou os recursos de autenticação.');
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -73,6 +71,7 @@ const app = express();
 let sock = null;
 let initializing = null;
 let pairingBusy = false;
+let pendingPairingNumber = null;
 let intentionalDisconnect = false;
 let reconnectTimer = null;
 let connectionState = 'close';
@@ -81,6 +80,9 @@ let contacts = {};
 let broadcastDraft = null;
 let broadcastRunning = false;
 let stopBroadcastRequested = false;
+
+let reconnectAttempts = 0;
+let pairingCodeRequested = false;
 
 // ==================================================
 // PRODUTOS DE DEMONSTRAÇÃO
@@ -132,7 +134,7 @@ const products = [
 ];
 
 // ==================================================
-// SUPABASE
+// SUPABASE - ARMAZENAMENTO
 // ==================================================
 
 async function storageGet(key) {
@@ -162,9 +164,7 @@ async function storageSet(key, value) {
       key,
       value: jsonValue,
       updated_at: new Date().toISOString()
-    }, {
-      onConflict: 'key'
-    });
+    }, { onConflict: 'key' });
 
   if (error) throw error;
 }
@@ -187,6 +187,24 @@ async function clearWhatsAppAuth() {
   if (error) throw error;
 }
 
+async function saveContacts() {
+  await storageSet('contacts', contacts);
+}
+
+async function initializeStorage() {
+  await fs.mkdir(CAMPAIGNS_DIR, { recursive: true });
+  contacts = (await storageGet('contacts')) || {};
+
+  console.log(
+    'Contatos autorizados:',
+    Object.values(contacts).filter(c => c.active && c.consent).length
+  );
+}
+
+// ==================================================
+// AUTENTICAÇÃO BAILEYS NO SUPABASE
+// ==================================================
+
 async function getSupabaseAuthState() {
   let creds = await storageGet('auth:creds');
 
@@ -200,9 +218,7 @@ async function getSupabaseAuthState() {
       const result = {};
 
       for (const id of ids) {
-        let value = await storageGet(
-          `auth:key:${type}:${id}`
-        );
+        let value = await storageGet(`auth:key:${type}:${id}`);
 
         if (
           value &&
@@ -240,24 +256,8 @@ async function getSupabaseAuthState() {
         ? makeCacheableSignalKeyStore(keys, logger)
         : keys
     },
-
     saveCreds: () => storageSet('auth:creds', creds)
   };
-}
-
-async function saveContacts() {
-  await storageSet('contacts', contacts);
-}
-
-async function initializeStorage() {
-  await fs.mkdir(CAMPAIGNS_DIR, { recursive: true });
-
-  contacts = (await storageGet('contacts')) || {};
-
-  console.log(
-    'Contatos autorizados:',
-    Object.values(contacts).filter(c => c.active && c.consent).length
-  );
 }
 
 // ==================================================
@@ -297,17 +297,16 @@ function getAuthorizedContacts() {
     .map(([jid, c]) => ({ jid, ...c }));
 }
 
-function safeCampaignId() {
-  return randomUUID().replace(/-/g, '').slice(0, 12);
+function getCampaignProduct(id) {
+  if (!broadcastDraft) return null;
+  return broadcastDraft.cards.find(card => card.id === id) || null;
 }
 
 // ==================================================
 // SERVIDOR
 // ==================================================
 
-app.get('/', (_, res) => {
-  res.send('BELLAMY STORE - ONLINE');
-});
+app.get('/', (_, res) => res.send('BELLAMY STORE ONLINE'));
 
 app.get('/health', (_, res) => {
   res.json({
@@ -324,7 +323,7 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 // ==================================================
-// MENU ADMINISTRATIVO
+// MENU TELEGRAM
 // ==================================================
 
 const adminMenu = Markup.inlineKeyboard([
@@ -336,9 +335,7 @@ const adminMenu = Markup.inlineKeyboard([
 ]);
 
 bot.start(async ctx => {
-  if (!isOwner(ctx)) {
-    return ctx.reply('⛔ Acesso não autorizado.');
-  }
+  if (!isOwner(ctx)) return ctx.reply('⛔ Acesso não autorizado.');
 
   await ctx.reply(
     '🤖 BELLAMY STORE\n\nPAINEL ADMINISTRATIVO\n\nEscolha uma opção:',
@@ -352,7 +349,7 @@ bot.start(async ctx => {
 
 async function showStatus(ctx) {
   await ctx.reply(
-    '📊 STATUS DO SISTEMA\n\n' +
+    '📊 STATUS\n\n' +
     `WhatsApp: ${sock?.user ? '🟢 Conectado' : '🔴 Desconectado'}\n` +
     `Conexão: ${connectionState}\n` +
     `Contatos autorizados: ${getAuthorizedContacts().length}\n` +
@@ -371,7 +368,7 @@ bot.action('status', async ctx => {
 });
 
 // ==================================================
-// CONEXÃO WHATSAPP
+// BAILEYS - CONEXÃO E RECONEXÃO
 // ==================================================
 
 async function connectWhatsApp() {
@@ -382,7 +379,7 @@ async function connectWhatsApp() {
     const { state, saveCreds } = await getSupabaseAuthState();
     const { version } = await fetchLatestBaileysVersion();
 
-    console.log('Versão WhatsApp:', version);
+    console.log('Versão Baileys:', version);
 
     const newSocket = makeWASocket({
       version,
@@ -393,73 +390,29 @@ async function connectWhatsApp() {
       defaultQueryTimeoutMs: 60000,
       keepAliveIntervalMs: 30000,
       markOnlineOnConnect: false,
-      syncFullHistory: false,
-      printQRInTerminal: false
+      syncFullHistory: false
     });
 
     sock = newSocket;
     connectionState = 'connecting';
 
-    newSocket.ev.on('creds.update', () => {
-      saveCreds().catch(error => {
-        console.error('Erro ao salvar sessão:', error);
-      });
-    });
-
-    registerMessageHandler(newSocket);
-
-    newSocket.ev.on('connection.update', async update => {
-      const { connection, lastDisconnect } = update;
-
-      if (connection) {
-        connectionState = connection;
-        console.log('WhatsApp:', connection);
+    // Processamento sequencial: salvar credenciais antes
+    // de tratar a desconexão de reinício 515.
+    newSocket.ev.process(async events => {
+      if (events['creds.update']) {
+        await saveCreds();
       }
 
-      if (connection === 'open') {
-        console.log('WhatsApp conectado.');
-
-        await bot.telegram.sendMessage(
-          OWNER_ID,
-          '✅ WhatsApp conectado!\n\nAtendimento e campanhas ativos.'
-        ).catch(() => {});
+      if (events['messages.upsert']) {
+        await processIncomingMessages(newSocket, events['messages.upsert']);
       }
 
-      if (connection === 'close') {
-        const error = lastDisconnect?.error;
-        const statusCode = error?.output?.statusCode;
-
-        console.error('Conexão encerrada:', {
-          statusCode,
-          message: error?.message
-        });
-
-        if (sock === newSocket) sock = null;
-
-        connectionState = 'close';
-
-        if (intentionalDisconnect) return;
-
-        if (statusCode === DisconnectReason.loggedOut) {
-          await clearWhatsAppAuth().catch(console.error);
-
-          await bot.telegram.sendMessage(
-            OWNER_ID,
-            '⚠️ Sessão encerrada. Será necessário fazer um novo pareamento.'
-          ).catch(() => {});
-
-          return;
-        }
-
-        if (!reconnectTimer) {
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-
-            connectWhatsApp().catch(error => {
-              console.error('Erro ao reconectar:', error);
-            });
-          }, 5000);
-        }
+      if (events['connection.update']) {
+        await handleConnectionUpdate(
+          newSocket,
+          events['connection.update'],
+          state
+        );
       }
     });
 
@@ -473,57 +426,189 @@ async function connectWhatsApp() {
   }
 }
 
+async function handleConnectionUpdate(newSocket, update, state) {
+  const { connection, lastDisconnect, qr } = update;
+
+  if (connection) {
+    connectionState = connection;
+    console.log('ESTADO WHATSAPP:', connection);
+  }
+
+  // Solicitar o código quando o socket estiver conectando.
+  // Não esperar exclusivamente pelo evento QR.
+  if (
+    connection === 'connecting' &&
+    pendingPairingNumber &&
+    !pairingCodeRequested &&
+    !state.creds.registered
+  ) {
+    pairingCodeRequested = true;
+
+    try {
+      await wait(2000);
+
+      if (sock !== newSocket || newSocket.user) return;
+
+      const code = await newSocket.requestPairingCode(
+        pendingPairingNumber
+      );
+
+      await bot.telegram.sendMessage(
+        OWNER_ID,
+        '🔐 CÓDIGO DE PAREAMENTO\n\n' +
+        `${code}\n\n` +
+        'WhatsApp → Dispositivos conectados → Conectar dispositivo → Conectar com número de telefone.\n\n' +
+        'Digite o código imediatamente.'
+      );
+
+    } catch (error) {
+      pairingCodeRequested = false;
+
+      console.error('ERRO AO GERAR CÓDIGO:', error);
+
+      await bot.telegram.sendMessage(
+        OWNER_ID,
+        `❌ Não foi possível gerar o código: ${error.message}`
+      ).catch(() => {});
+    }
+  }
+
+  if (qr) {
+    console.log('Evento QR recebido.');
+  }
+
+  if (connection === 'open') {
+    reconnectAttempts = 0;
+    pairingCodeRequested = false;
+    pendingPairingNumber = null;
+
+    console.log('WHATSAPP CONECTADO:', newSocket.user?.id);
+
+    await bot.telegram.sendMessage(
+      OWNER_ID,
+      '✅ WHATSAPP CONECTADO COM SUCESSO!'
+    ).catch(() => {});
+  }
+
+  if (connection !== 'close') return;
+
+  const error = lastDisconnect?.error;
+  const statusCode = error?.output?.statusCode;
+
+  console.error('WHATSAPP DESCONECTOU:', {
+    statusCode,
+    message: error?.message
+  });
+
+  if (sock === newSocket) sock = null;
+  connectionState = 'close';
+
+  if (intentionalDisconnect) return;
+
+  // 515 é reinício exigido após pareamento.
+  if (
+    statusCode === DisconnectReason.restartRequired ||
+    statusCode === 515
+  ) {
+    console.log('REINÍCIO 515: ABRINDO NOVO SOCKET.');
+
+    setTimeout(() => {
+      connectWhatsApp().catch(console.error);
+    }, 500);
+
+    return;
+  }
+
+  if (statusCode === DisconnectReason.loggedOut) {
+    pendingPairingNumber = null;
+    pairingCodeRequested = false;
+
+    await clearWhatsAppAuth().catch(console.error);
+
+    await bot.telegram.sendMessage(
+      OWNER_ID,
+      '⚠️ WhatsApp desconectado da sessão. Faça um novo pareamento.'
+    ).catch(() => {});
+
+    return;
+  }
+
+  if (
+    statusCode === DisconnectReason.forbidden ||
+    statusCode === 403 ||
+    statusCode === 440 ||
+    statusCode === 411
+  ) {
+    await bot.telegram.sendMessage(
+      OWNER_ID,
+      `⚠️ Conexão recusada pelo WhatsApp. Código: ${statusCode}.`
+    ).catch(() => {});
+
+    return;
+  }
+
+  if (!reconnectTimer) {
+    reconnectAttempts++;
+
+    const delay = Math.min(
+      30000,
+      3000 * reconnectAttempts
+    );
+
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWhatsApp().catch(console.error);
+    }, delay);
+  }
+}
+
 // ==================================================
 // PAREAMENTO
 // ==================================================
 
 async function pairWhatsApp(ctx, number) {
   if (pairingBusy) {
-    return ctx.reply('⏳ Pareamento em andamento.');
+    return ctx.reply('⏳ Pareamento já em andamento.');
   }
 
   number = String(number).replace(/\D/g, '');
 
-  if (!/^\d{10,15}$/.test(number)) {
-    return ctx.reply('❌ Número internacional inválido.');
+  if (!/^55\d{10,11}$/.test(number)) {
+    return ctx.reply(
+      '❌ Número inválido.\n\n' +
+      'Use o formato brasileiro com DDI 55.\n' +
+      'Exemplo: 5511999999999'
+    );
   }
 
   if (sock?.user) {
-    return ctx.reply('✅ WhatsApp já conectado.');
+    return ctx.reply('✅ WhatsApp já está conectado.');
   }
 
-  if (sock) {
-    return ctx.reply('⏳ Conexão em andamento. Consulte /status.');
+  if (sock || initializing) {
+    return ctx.reply('⏳ Conexão em andamento. Aguarde.');
   }
 
   pairingBusy = true;
+  pendingPairingNumber = number;
+  pairingCodeRequested = false;
 
   try {
-    await ctx.reply('⏳ Inicializando WhatsApp...');
-
-    const currentSocket = await connectWhatsApp();
-
-    await wait(3000);
-
-    if (currentSocket !== sock) {
-      throw new Error('Socket encerrado.');
-    }
-
-    if (currentSocket.user) {
-      return ctx.reply('✅ WhatsApp conectado.');
-    }
-
-    const code = await currentSocket.requestPairingCode(number);
-
     await ctx.reply(
-      '🔐 CÓDIGO DE PAREAMENTO\n\n' +
-      `${code}\n\n` +
-      'Abra Dispositivos conectados no WhatsApp e escolha Conectar com número de telefone.'
+      '⏳ Iniciando conexão.\n\n' +
+      'Aguarde o código de pareamento.'
     );
 
+    await connectWhatsApp();
+
   } catch (error) {
-    console.error('Erro pareamento:', error);
-    await ctx.reply(`❌ Falha no pareamento: ${error.message}`);
+    pendingPairingNumber = null;
+    pairingCodeRequested = false;
+
+    console.error('ERRO PAREAMENTO:', error);
+
+    await ctx.reply(`❌ Erro: ${error.message}`);
+
   } finally {
     pairingBusy = false;
   }
@@ -547,9 +632,8 @@ bot.command('conectar', async ctx => {
 
 bot.action('connect', async ctx => {
   await ctx.answerCbQuery();
-
   if (isOwner(ctx)) {
-    await ctx.reply('Envie o número com DDI e DDD.');
+    await ctx.reply('Envie /conectar seguido do número com DDI e DDD.');
   }
 });
 
@@ -570,6 +654,8 @@ async function disconnectWhatsApp(ctx) {
   const oldSocket = sock;
   sock = null;
   connectionState = 'close';
+  pendingPairingNumber = null;
+  pairingCodeRequested = false;
 
   try {
     if (oldSocket) {
@@ -582,10 +668,10 @@ async function disconnectWhatsApp(ctx) {
 
     await clearWhatsAppAuth();
 
-    await ctx.reply('🔌 WhatsApp desconectado e sessão removida.');
+    await ctx.reply('🔌 WhatsApp desconectado. Sessão removida.');
 
   } catch (error) {
-    console.error('Erro desconectar:', error);
+    console.error('ERRO DESCONECTAR:', error);
     await ctx.reply(`Erro ao desconectar: ${error.message}`);
   } finally {
     intentionalDisconnect = false;
@@ -602,14 +688,11 @@ bot.action('disconnect', async ctx => {
 });
 
 // ==================================================
-// WHATSAPP - MENU
+// WHATSAPP - ENVIO DE TEXTO E MENU
 // ==================================================
 
 async function sendText(jid, text) {
-  if (!sock?.user) {
-    throw new Error('WhatsApp não conectado.');
-  }
-
+  if (!sock?.user) throw new Error('WhatsApp não conectado.');
   return sock.sendMessage(jid, { text });
 }
 
@@ -618,32 +701,30 @@ async function sendMainMenu(jid) {
     jid,
     '🤖 BELLAMY STORE\n\n' +
     'Olá! Seja bem-vindo à nossa loja!\n\n' +
-    'Escolha uma opção enviando uma palavra:\n\n' +
     '💸 SALDO — Adicionar saldo\n' +
-    '🛍️ SERVIÇOS — Ver assinaturas\n' +
+    '🛍️ SERVIÇOS — Ver produtos\n' +
     '👤 CONTA — Minha conta\n' +
     '💼 ASSOCIADO — Área do associado\n' +
     '🆘 SUPORTE — Atendimento\n\n' +
-    '📢 Para receber promoções, envie PROMO.'
+    'Digite a opção desejada.'
   );
 }
 
 // ==================================================
-// CATÁLOGO DE DEMONSTRAÇÃO
+// CATÁLOGO DEMONSTRATIVO
 // ==================================================
 
 async function sendCatalog(jid) {
-  const text = products.map((p, i) =>
-    `${i + 1}. ${p.name}\n` +
+  const list = products.map((p, index) =>
+    `${index + 1}. ${p.name}\n` +
     `💰 ${formatMoney(p.price)} | 📦 Estoque: ${p.stock}`
   ).join('\n\n');
 
   await sendText(
     jid,
-    '📂 BELLAMY STORE — SERVIÇOS\n\n' +
-    `${text}\n\n` +
-    'Envie o número do produto para ver os detalhes.\n' +
-    'Exemplo: 1\n\nDigite MENU para voltar.'
+    '📂 VER SERVIÇOS\n\n' +
+    `${list}\n\n` +
+    'Digite o número do produto para abrir os detalhes.'
   );
 }
 
@@ -697,18 +778,14 @@ async function handleAction(jid, action) {
 
   if (action.startsWith('promo_interest_')) {
     const id = action.replace('promo_interest_', '');
-    const product = getCampaignProduct(id);
+    const card = broadcastDraft?.cards?.find(c => c.id === id);
 
-    if (product) {
-      await sendText(
-        jid,
-        `❤️ Você demonstrou interesse em ${product.name}.\n\n` +
-        `Preço: ${formatMoney(product.price)}\n\n` +
-        'Nossa equipe poderá ajudar com os detalhes.'
-      );
-    } else {
-      await sendText(jid, '❤️ Obrigado pelo interesse na promoção!');
-    }
+    await sendText(
+      jid,
+      card
+        ? `❤️ Interesse em ${card.name}\nPreço: ${formatMoney(card.price)}`
+        : '❤️ Obrigado pelo interesse! Nossa equipe poderá ajudar.'
+    );
 
     return true;
   }
@@ -723,10 +800,9 @@ async function handleAction(jid, action) {
 
     await sendText(
       jid,
-      '🛒 CONFIRMAÇÃO DE DEMONSTRAÇÃO\n\n' +
-      `${product.name}\n` +
-      `${formatMoney(product.price)}\n\n` +
-      'Esta demonstração não cria cobrança nem pedido real.'
+      `🛒 CONFIRMAÇÃO DE DEMONSTRAÇÃO\n\n` +
+      `${product.name}\n${formatMoney(product.price)}\n\n` +
+      'Nenhuma cobrança ou pedido real foi criado.'
     );
 
     return true;
@@ -758,12 +834,7 @@ function getContactJid(message) {
 
   return candidates.find(jid =>
     typeof jid === 'string' &&
-    (
-      jid.endsWith('@s.whatsapp.net') ||
-      jid.endsWith('@lid')
-    ) &&
-    !jid.endsWith('@g.us') &&
-    !jid.endsWith('@broadcast')
+    jid.endsWith('@s.whatsapp.net')
   ) || null;
 }
 
@@ -790,7 +861,7 @@ async function unsubscribeContact(jid) {
 }
 
 // ==================================================
-// RESPOSTAS INTERATIVAS
+// MENSAGENS RECEBIDAS
 // ==================================================
 
 function extractText(message) {
@@ -801,7 +872,6 @@ function extractText(message) {
     content.extendedTextMessage?.text ||
     content.imageMessage?.caption ||
     content.videoMessage?.caption ||
-    content.documentMessage?.caption ||
     content.buttonsResponseMessage?.selectedButtonId ||
     content.listResponseMessage?.singleSelectReply?.selectedRowId ||
     content.templateButtonReplyMessage?.selectedId ||
@@ -812,166 +882,108 @@ function extractText(message) {
 function extractAction(message) {
   const content = message.message || {};
 
-  if (content.buttonsResponseMessage?.selectedButtonId) {
-    return content.buttonsResponseMessage.selectedButtonId;
-  }
+  return (
+    content.buttonsResponseMessage?.selectedButtonId ||
+    content.listResponseMessage?.singleSelectReply?.selectedRowId ||
+    content.templateButtonReplyMessage?.selectedId ||
+    baileys.getInteractiveResponse?.(message)?.id ||
+    ''
+  );
+}
 
-  if (content.listResponseMessage?.singleSelectReply?.selectedRowId) {
-    return content.listResponseMessage.singleSelectReply.selectedRowId;
-  }
+async function processIncomingMessages(socket, event) {
+  if (event.type !== 'notify') return;
 
-  if (content.templateButtonReplyMessage?.selectedId) {
-    return content.templateButtonReplyMessage.selectedId;
-  }
-
-  if (typeof baileys.getInteractiveResponse === 'function') {
+  for (const message of event.messages || []) {
     try {
-      return baileys.getInteractiveResponse(message)?.id || '';
+      if (!message.message || message.key.fromMe) continue;
+
+      const jid = getContactJid(message);
+      if (!jid) continue;
+
+      const text = normalize(extractText(message));
+      const action = extractAction(message);
+
+      console.log('MENSAGEM:', jid, text, action);
+
+      if (['sair', 'parar', 'cancelar promo'].includes(text)) {
+        await unsubscribeContact(jid);
+        await sendText(jid, '✅ Você não receberá mais promoções. Envie PROMO para voltar.');
+        continue;
+      }
+
+      if (text === 'promo' || text === 'quero promo') {
+        await subscribeContact(jid);
+        await sendText(jid, '✅ Cadastro confirmado! Para cancelar, envie SAIR.');
+        continue;
+      }
+
+      if (action && await handleAction(jid, action)) continue;
+
+      if (
+        ['oi', 'ola', 'menu', '/start', 'bom dia', 'boa tarde', 'boa noite']
+          .includes(text)
+      ) {
+        await sendMainMenu(jid);
+        continue;
+      }
+
+      if (['servicos', 'catalogo', 'assinaturas'].includes(text)) {
+        await sendCatalog(jid);
+        continue;
+      }
+
+      if (text === 'saldo') {
+        await handleAction(jid, 'menu_saldo');
+        continue;
+      }
+
+      if (text === 'conta' || text === 'meu') {
+        await handleAction(jid, 'menu_conta');
+        continue;
+      }
+
+      if (text === 'associado') {
+        await handleAction(jid, 'menu_associado');
+        continue;
+      }
+
+      if (text === 'suporte') {
+        await handleAction(jid, 'menu_suporte');
+        continue;
+      }
+
+      if (text.startsWith('comprar ')) {
+        const product = getProduct(text.slice(8).trim());
+
+        if (product) {
+          await sendProductDetails(jid, product);
+          continue;
+        }
+      }
+
+      const productNumber = Number(text);
+
+      if (
+        Number.isInteger(productNumber) &&
+        productNumber >= 1 &&
+        productNumber <= products.length
+      ) {
+        await sendProductDetails(jid, products[productNumber - 1]);
+        continue;
+      }
+
+      await sendText(jid, '🤖 Não entendi. Digite MENU para abrir as opções.');
+
     } catch (error) {
-      console.error('Erro lendo botão:', error);
+      console.error('ERRO MENSAGEM:', error);
     }
   }
-
-  return '';
 }
 
 // ==================================================
-// MENSAGENS RECEBIDAS
+// CAMPANHAS - INÍCIO
 // ==================================================
-
-function registerMessageHandler(socket) {
-  socket.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-
-    for (const message of messages) {
-      try {
-        if (!message.message || message.key.fromMe) continue;
-
-        const jid = getContactJid(message);
-        if (!jid) continue;
-
-        const text = normalize(extractText(message));
-        const action = extractAction(message);
-
-        console.log('MENSAGEM RECEBIDA:', {
-          jid,
-          text,
-          action
-        });
-
-        if (
-          ['sair', 'parar', 'cancelar promo', 'nao quero promo']
-            .includes(text)
-        ) {
-          await unsubscribeContact(jid);
-
-          await sendText(
-            jid,
-            '✅ Você não receberá mais nossas promoções. Envie PROMO para voltar.'
-          );
-
-          continue;
-        }
-
-        if (text === 'promo' || text === 'quero promo') {
-          await subscribeContact(jid);
-
-          await sendText(
-            jid,
-            '✅ Cadastro confirmado! Você autorizou receber nossas promoções. Para cancelar, envie SAIR.'
-          );
-
-          continue;
-        }
-
-        if (action && await handleAction(jid, action)) {
-          continue;
-        }
-
-        if (
-          ['oi', 'ola', 'menu', '/start', 'bom dia', 'boa tarde', 'boa noite']
-            .includes(text)
-        ) {
-          await sendMainMenu(jid);
-          continue;
-        }
-
-        if (['servicos', 'catalogo', 'assinaturas'].includes(text)) {
-          await sendCatalog(jid);
-          continue;
-        }
-
-        if (text === 'saldo') {
-          await handleAction(jid, 'menu_saldo');
-          continue;
-        }
-
-        if (text === 'conta' || text === 'meu') {
-          await handleAction(jid, 'menu_conta');
-          continue;
-        }
-
-        if (text === 'associado') {
-          await handleAction(jid, 'menu_associado');
-          continue;
-        }
-
-        if (text === 'suporte') {
-          await handleAction(jid, 'menu_suporte');
-          continue;
-        }
-
-        if (text.startsWith('comprar ')) {
-          const id = text.slice('comprar '.length).trim();
-          const product = getProduct(id);
-
-          if (product) {
-            await sendProductDetails(jid, product);
-            continue;
-          }
-        }
-
-        const productNumber = Number(text);
-
-        if (
-          Number.isInteger(productNumber) &&
-          productNumber >= 1 &&
-          productNumber <= products.length
-        ) {
-          await sendProductDetails(jid, products[productNumber - 1]);
-          continue;
-        }
-
-        await sendText(
-          jid,
-          '🤖 Não entendi sua mensagem.\n\nDigite MENU para abrir as opções.'
-        );
-
-      } catch (error) {
-        console.error('Erro ao processar mensagem:', error);
-      }
-    }
-  });
-}
-
-// ==================================================
-// EDITOR DE CAMPANHAS
-// ==================================================
-
-function getCampaignProduct(id) {
-  if (!broadcastDraft) return null;
-
-  return broadcastDraft.cards.find(card => card.id === id) || null;
-}
-
-async function removeDraftFiles(draft) {
-  if (!draft?.id) return;
-
-  await fs.rm(
-    path.join(CAMPAIGNS_DIR, draft.id),
-    { recursive: true, force: true }
-  ).catch(() => {});
-}
 
 function beginBroadcast(ctx) {
   if (broadcastRunning) {
@@ -979,12 +991,11 @@ function beginBroadcast(ctx) {
   }
 
   if (broadcastDraft) {
-    return ctx.reply('⚠️ Já existe uma campanha em preparação. Use /cancelar para descartá-la.');
+    return ctx.reply('⚠️ Já existe uma campanha em preparação. Use /cancelar.');
   }
 
   broadcastDraft = {
-    id: safeCampaignId(),
-    owner: String(ctx.from.id),
+    id: randomUUID().replace(/-/g, '').slice(0, 12),
     description: '',
     count: 0,
     cards: [],
@@ -993,10 +1004,8 @@ function beginBroadcast(ctx) {
   };
 
   return ctx.reply(
-    '📢 CRIAR CARROSSEL DE PRODUTOS\n\n' +
-    'Primeiro, envie o texto principal da campanha.\n\n' +
-    'Exemplo: 🔥 Ofertas especiais da Bellamy Store!\n\n' +
-    'Digite /cancelar para cancelar.'
+    '📢 CRIAR CARROSSEL\n\n' +
+    'Envie o texto principal da campanha.'
   );
 }
 
@@ -1006,25 +1015,27 @@ bot.command('broadcast', async ctx => {
 
 bot.action('new_broadcast', async ctx => {
   await ctx.answerCbQuery();
-
   if (isOwner(ctx)) beginBroadcast(ctx);
 });
 
 bot.command('cancelar', async ctx => {
   if (!isOwner(ctx)) return;
 
-  if (!broadcastDraft) {
-    return ctx.reply('Não existe campanha em preparação.');
+  if (broadcastDraft) {
+    await fs.rm(
+      path.join(CAMPAIGNS_DIR, broadcastDraft.id),
+      { recursive: true, force: true }
+    ).catch(() => {});
+
+    broadcastDraft = null;
+    return ctx.reply('❌ Campanha cancelada.');
   }
 
-  await removeDraftFiles(broadcastDraft);
-  broadcastDraft = null;
-
-  await ctx.reply('❌ Campanha cancelada.');
+  await ctx.reply('Não existe campanha em preparação.');
 });
 
 // ==================================================
-// EDITOR - RECEBER TEXTO
+// CAMPANHAS - TEXTO E CADASTRO
 // ==================================================
 
 bot.on('text', async ctx => {
@@ -1033,101 +1044,86 @@ bot.on('text', async ctx => {
   const text = ctx.message.text.trim();
 
   if (text.startsWith('/')) return;
-
   if (!broadcastDraft) return;
 
   const draft = broadcastDraft;
 
   if (draft.step === 'description') {
     if (text.length < 3 || text.length > 1500) {
-      return ctx.reply('O texto principal deve ter entre 3 e 1500 caracteres.');
+      return ctx.reply('O texto deve ter entre 3 e 1500 caracteres.');
     }
 
     draft.description = text;
     draft.step = 'count';
 
-    return ctx.reply(
-      '🛍️ QUANTOS PRODUTOS TERÁ O CARROSSEL?\n\n' +
-      'Digite um número entre 2 e 10.'
-    );
+    return ctx.reply('Quantos produtos terá o carrossel? Informe de 2 a 10.');
   }
 
   if (draft.step === 'count') {
     const count = Number(text);
 
     if (!Number.isInteger(count) || count < 2 || count > 10) {
-      return ctx.reply('❌ Informe um número entre 2 e 10.');
+      return ctx.reply('Informe um número entre 2 e 10.');
     }
 
     draft.count = count;
-    draft.current = 0;
-    draft.cards = [];
     draft.step = 'photo';
 
-    return askForProductPhoto(ctx);
+    return ctx.reply('🖼️ Envie a foto do primeiro produto.');
   }
 
   const card = draft.cards[draft.current];
 
-  if (!card) {
-    return ctx.reply('Erro ao localizar o produto atual. Use /cancelar e comece novamente.');
-  }
+  if (!card) return;
 
   if (draft.step === 'name') {
     if (text.length < 2 || text.length > 50) {
-      return ctx.reply('O nome deve ter entre 2 e 50 caracteres.');
+      return ctx.reply('Nome deve ter entre 2 e 50 caracteres.');
     }
 
     card.name = text;
     draft.step = 'price';
 
-    return ctx.reply('💰 Informe o preço do produto.\n\nExemplo: 19,90');
+    return ctx.reply('💰 Informe o preço. Exemplo: 19,90');
   }
 
   if (draft.step === 'price') {
-    const normalizedPrice = text
-      .replace(/[R$\s]/g, '')
-      .replace(/\./g, '')
-      .replace(',', '.');
-
-    const price = Number(normalizedPrice);
+    const price = Number(
+      text.replace(/[R$\s]/g, '').replace(/\./g, '').replace(',', '.')
+    );
 
     if (!Number.isFinite(price) || price <= 0 || price > 100000) {
-      return ctx.reply('❌ Preço inválido. Exemplo: 19,90');
+      return ctx.reply('Preço inválido. Exemplo: 19,90');
     }
 
     card.price = price;
     draft.step = 'card_description';
 
-    return ctx.reply('📝 Agora envie uma descrição curta deste produto.');
+    return ctx.reply('📝 Envie a descrição do produto.');
   }
 
   if (draft.step === 'card_description') {
     if (text.length < 2 || text.length > 500) {
-      return ctx.reply('A descrição deve ter entre 2 e 500 caracteres.');
+      return ctx.reply('Descrição deve ter entre 2 e 500 caracteres.');
     }
 
     card.description = text;
     draft.step = 'button';
 
-    return ctx.reply(
-      '🔘 Qual será o texto do botão?\n\n' +
-      'Exemplo: Ver Netflix'
-    );
+    return ctx.reply('🔘 Informe o texto do botão. Exemplo: Ver Netflix');
   }
 
   if (draft.step === 'button') {
     if (text.length < 2 || text.length > 30) {
-      return ctx.reply('O botão deve ter entre 2 e 30 caracteres.');
+      return ctx.reply('Texto do botão deve ter entre 2 e 30 caracteres.');
     }
 
     card.buttonText = text;
-
     draft.current++;
 
     if (draft.current < draft.count) {
       draft.step = 'photo';
-      return askForProductPhoto(ctx);
+      return ctx.reply(`🖼️ Envie a foto do produto ${draft.current + 1}/${draft.count}.`);
     }
 
     draft.step = 'preview';
@@ -1136,20 +1132,7 @@ bot.on('text', async ctx => {
 });
 
 // ==================================================
-// EDITOR - PEDIR FOTO
-// ==================================================
-
-async function askForProductPhoto(ctx) {
-  const draft = broadcastDraft;
-
-  await ctx.reply(
-    `🖼️ PRODUTO ${draft.current + 1}/${draft.count}\n\n` +
-    'Envie a foto deste produto como imagem no Telegram.'
-  );
-}
-
-// ==================================================
-// EDITOR - RECEBER FOTO
+// CAMPANHAS - RECEBER FOTO
 // ==================================================
 
 bot.on('photo', async ctx => {
@@ -1158,23 +1141,24 @@ bot.on('photo', async ctx => {
   const draft = broadcastDraft;
 
   if (!draft || draft.step !== 'photo') {
-    return ctx.reply('Use /broadcast para iniciar uma campanha.');
+    return ctx.reply('Inicie uma campanha com /broadcast.');
   }
 
   try {
-    const photo = ctx.message.photo[ctx.message.photo.length - 1];
+    const photos = ctx.message.photo;
+    const photo = photos[photos.length - 1];
 
     const fileLink = await ctx.telegram.getFileLink(photo.file_id);
     const response = await fetch(fileLink.href);
 
     if (!response.ok) {
-      throw new Error('Falha ao baixar a foto do Telegram.');
+      throw new Error('Falha ao baixar a foto.');
     }
 
     const buffer = Buffer.from(await response.arrayBuffer());
 
     if (!buffer.length || buffer.length > 5 * 1024 * 1024) {
-      throw new Error('A imagem deve ter até 5 MB.');
+      throw new Error('Imagem deve ter até 5 MB.');
     }
 
     const folder = path.join(CAMPAIGNS_DIR, draft.id);
@@ -1198,32 +1182,26 @@ bot.on('photo', async ctx => {
 
     draft.step = 'name';
 
-    await ctx.reply(
-      '✅ Imagem recebida!\n\n' +
-      'Agora informe o nome do produto.'
-    );
+    await ctx.reply('✅ Foto recebida. Agora envie o nome do produto.');
 
   } catch (error) {
-    console.error('Erro ao receber foto:', error);
-
-    await ctx.reply(
-      `❌ Não foi possível receber a imagem: ${error.message}\n\nTente enviar novamente.`
-    );
+    console.error('ERRO FOTO:', error);
+    await ctx.reply(`❌ Erro ao receber foto: ${error.message}. Tente novamente.`);
   }
 });
 
 // ==================================================
-// PRÉVIA DA CAMPANHA
+// PRÉVIA
 // ==================================================
 
 async function showCampaignPreview(ctx) {
   const draft = broadcastDraft;
 
   if (!draft || draft.cards.length !== draft.count) {
-    return ctx.reply('❌ A campanha ainda não está completa.');
+    return ctx.reply('❌ Cadastro incompleto.');
   }
 
-  await ctx.reply('🧩 Montando prévia dos cartões...');
+  await ctx.reply('🧩 Montando prévia...');
 
   for (let i = 0; i < draft.cards.length; i++) {
     const card = draft.cards[i];
@@ -1236,8 +1214,8 @@ async function showCampaignPreview(ctx) {
           `🛍️ ${card.name}\n` +
           `💰 ${formatMoney(card.price)}\n\n` +
           `${card.description}\n\n` +
-          `🔘 Botão: ${card.buttonText}\n` +
-          `Cartão ${i + 1}/${draft.cards.length}`
+          `Botão: ${card.buttonText}\n` +
+          `Produto ${i + 1}/${draft.cards.length}`
       }
     );
   }
@@ -1245,79 +1223,77 @@ async function showCampaignPreview(ctx) {
   await ctx.reply(
     '✅ PRÉVIA COMPLETA\n\n' +
     `Produtos: ${draft.cards.length}\n` +
-    `Destinatários autorizados: ${getAuthorizedContacts().length}\n\n` +
-    'Deseja divulgar este carrossel?',
+    `Contatos autorizados: ${getAuthorizedContacts().length}\n\n` +
+    'Deseja enviar?',
     Markup.inlineKeyboard([
-      [
-        Markup.button.callback('🚀 CONFIRMAR ENVIO', 'broadcast_confirm')
-      ],
-      [
-        Markup.button.callback('❌ CANCELAR', 'broadcast_cancel')
-      ]
+      [Markup.button.callback('🚀 CONFIRMAR ENVIO', 'broadcast_confirm')],
+      [Markup.button.callback('❌ CANCELAR', 'broadcast_cancel')]
     ])
   );
 }
 
-// ==================================================
-// CANCELAR
-// ==================================================
-
 bot.action('broadcast_cancel', async ctx => {
   await ctx.answerCbQuery();
-
   if (!isOwner(ctx)) return;
 
-  await removeDraftFiles(broadcastDraft);
-  broadcastDraft = null;
+  if (broadcastDraft) {
+    await fs.rm(
+      path.join(CAMPAIGNS_DIR, broadcastDraft.id),
+      { recursive: true, force: true }
+    ).catch(() => {});
+  }
 
+  broadcastDraft = null;
   await ctx.reply('❌ Campanha cancelada.');
 });
 
 // ==================================================
-// ENVIO DO CARROSSEL WHATSAPP
+// ENVIO DO CARROSSEL
 // ==================================================
 
 async function sendCarousel(jid, campaign) {
   if (!sock?.user) {
-    throw new Error('WhatsApp não conectado.');
+    throw new Error('WhatsApp desconectado.');
   }
 
-  const cards = campaign.cards.map((card, index) => ({
-    header: {
-      image: {
-        url: card.imagePath
-      }
-    },
+  const cards = [];
 
-    body:
-      `🛍️ ${card.name}\n\n` +
-      `${card.description}\n\n` +
-      `💰 ${formatMoney(card.price)}`,
+  for (let i = 0; i < campaign.cards.length; i++) {
+    const card = campaign.cards[i];
 
-    footer: `Produto ${index + 1}/${campaign.cards.length}`,
+    // Cada imagem é enviada como Buffer para o Baileys.
+    const imageBuffer = await fs.readFile(card.imagePath);
 
-    buttons: [
-      {
-        type: 'quick_reply',
-        id: `promo_interest_${card.id}`,
-        text: card.buttonText
-      }
-    ]
-  }));
+    cards.push({
+      header: {
+        image: imageBuffer
+      },
+      body:
+        `🛍️ ${card.name}\n\n` +
+        `${card.description}\n\n` +
+        `💰 ${formatMoney(card.price)}`,
+      footer: `Produto ${i + 1}/${campaign.cards.length}`,
+      buttons: [
+        {
+          type: 'quick_reply',
+          id: `promo_interest_${card.id}`,
+          text: card.buttonText
+        }
+      ]
+    });
+  }
 
   return sock.sendMessage(jid, {
     interactive: {
       body: campaign.description,
       footer: 'BELLAMY STORE',
-      carousel: {
-        cards
-      }
+      carousel: { cards }
     }
   });
 }
 
 // ==================================================
-// CONFIRMAR E EXECUTAR CAMPANHA
+// EXECUTAR CAMPANHA
 // ==================================================
 
 async function executeBroadcast(ctx) {
@@ -1326,7 +1302,7 @@ async function executeBroadcast(ctx) {
   }
 
   if (!sock?.user) {
-    return ctx.reply('❌ Conecte o WhatsApp antes de divulgar.');
+    return ctx.reply('❌ Conecte o WhatsApp primeiro.');
   }
 
   if (!broadcastDraft || broadcastDraft.step !== 'preview') {
@@ -1351,8 +1327,7 @@ async function executeBroadcast(ctx) {
   await ctx.reply(
     '🚀 CAMPANHA INICIADA\n\n' +
     `Produtos: ${campaign.cards.length}\n` +
-    `Destinatários: ${recipients.length}\n\n` +
-    'Enviando individualmente.'
+    `Destinatários: ${recipients.length}`
   );
 
   try {
@@ -1373,15 +1348,9 @@ async function executeBroadcast(ctx) {
       try {
         await sendCarousel(contact.jid, campaign);
         sent++;
-
       } catch (error) {
         failed++;
-
-        console.error(
-          'Falha ao enviar carrossel:',
-          contact.jid,
-          error.message
-        );
+        console.error('FALHA ENVIO:', contact.jid, error.message);
       }
 
       await wait(3500);
@@ -1401,15 +1370,14 @@ async function executeBroadcast(ctx) {
     }
 
   } catch (error) {
-    console.error('Erro geral da campanha:', error);
+    console.error('ERRO CAMPANHA:', error);
     await ctx.reply(`⚠️ Campanha interrompida: ${error.message}`);
 
   } finally {
     broadcastRunning = false;
     stopBroadcastRequested = false;
 
-    const stopped =
-      sent + failed + skipped < recipients.length;
+    const stopped = sent + failed + skipped < recipients.length;
 
     await ctx.reply(
       '📢 RELATÓRIO FINAL\n\n' +
@@ -1421,21 +1389,17 @@ async function executeBroadcast(ctx) {
       adminMenu
     );
 
-    await removeDraftFiles(campaign);
+    await fs.rm(
+      path.join(CAMPAIGNS_DIR, campaign.id),
+      { recursive: true, force: true }
+    ).catch(() => {});
   }
 }
 
 bot.action('broadcast_confirm', async ctx => {
   await ctx.answerCbQuery();
-
-  if (isOwner(ctx)) {
-    await executeBroadcast(ctx);
-  }
+  if (isOwner(ctx)) await executeBroadcast(ctx);
 });
-
-// ==================================================
-// PARAR CAMPANHA
-// ==================================================
 
 bot.command('pararbroadcast', async ctx => {
   if (!isOwner(ctx)) return;
@@ -1445,14 +1409,11 @@ bot.command('pararbroadcast', async ctx => {
   }
 
   stopBroadcastRequested = true;
-
-  await ctx.reply(
-    '⏸️ Solicitação recebida. O envio será interrompido antes do próximo contato.'
-  );
+  await ctx.reply('⏸️ O envio será interrompido antes do próximo contato.');
 });
 
 // ==================================================
-// AUTORIZAR CONTATO
+// CONTATOS - ADMIN
 // ==================================================
 
 bot.command('autorizar', async ctx => {
@@ -1476,13 +1437,8 @@ bot.command('autorizar', async ctx => {
   };
 
   await saveContacts();
-
   await ctx.reply(`✅ Contato autorizado: ${number}`);
 });
-
-// ==================================================
-// REVOGAR CONTATO
-// ==================================================
 
 bot.command('revogar', async ctx => {
   if (!isOwner(ctx)) return;
@@ -1498,13 +1454,8 @@ bot.command('revogar', async ctx => {
   }
 
   await unsubscribeContact(`${number}@s.whatsapp.net`);
-
   await ctx.reply(`✅ Autorização removida: ${number}`);
 });
-
-// ==================================================
-// LISTAR CONTATOS
-// ==================================================
 
 async function showContacts(ctx) {
   const authorized = getAuthorizedContacts();
@@ -1529,20 +1480,22 @@ bot.action('contacts', async ctx => {
 });
 
 // ==================================================
-// ERROS E INICIALIZAÇÃO
+// TRATAMENTO DE ERROS
 // ==================================================
 
 bot.catch(error => {
   console.error('ERRO TELEGRAM:', error);
 });
 
-await initializeStorage();
+// ==================================================
+// INICIALIZAÇÃO
+// ==================================================
 
+await initializeStorage();
 await bot.launch();
 
 console.log('BELLAMY STORE INICIADO!');
 
-// Recuperar sessão
 try {
   const { state } = await getSupabaseAuthState();
 
@@ -1552,7 +1505,6 @@ try {
   } else {
     console.log('Aguardando pareamento.');
   }
-
 } catch (error) {
   console.error('ERRO RECUPERAR SESSÃO:', error);
 }
@@ -1566,9 +1518,7 @@ async function shutdown(signal) {
 
   intentionalDisconnect = true;
 
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-  }
+  if (reconnectTimer) clearTimeout(reconnectTimer);
 
   try {
     sock?.end(new Error(signal));
