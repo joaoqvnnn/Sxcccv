@@ -5,15 +5,30 @@ import pino from 'pino';
 import fs from 'node:fs/promises';
 import { Telegraf, Markup } from 'telegraf';
 
-import makeWASocket, {
+import * as baileys from '@whiskeysockets/baileys';
+
+// Corrige a compatibilidade de exportação do Baileys
+const makeWASocket =
+  baileys.default?.default ||
+  baileys.default ||
+  baileys.makeWASocket;
+
+const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion
-} from '@whiskeysockets/baileys';
+} = baileys;
 
-// ======================================
+if (typeof makeWASocket !== 'function') {
+  throw new Error(
+    'makeWASocket não encontrado. Exports: ' +
+    Object.keys(baileys).join(', ')
+  );
+}
+
+// =====================================
 // CONFIGURAÇÕES
-// ======================================
+// =====================================
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OWNER_ID = String(process.env.OWNER_TELEGRAM_ID || '');
@@ -21,9 +36,7 @@ const SESSION_DIR = process.env.SESSION_DIR || '/var/data/auth';
 const PORT = process.env.PORT || 3000;
 
 if (!TOKEN || !OWNER_ID) {
-  throw new Error(
-    'Configure TELEGRAM_BOT_TOKEN e OWNER_TELEGRAM_ID.'
-  );
+  throw new Error('Configure as variáveis do Telegram.');
 }
 
 const logger = pino({ level: 'warn' });
@@ -37,9 +50,9 @@ let pairingBusy = false;
 let intentionalDisconnect = false;
 let connectionState = 'close';
 
-// ======================================
+// =====================================
 // SERVIDOR
-// ======================================
+// =====================================
 
 app.get('/', (_, res) => {
   res.send('WhatsApp Test Bot online!');
@@ -54,12 +67,12 @@ app.get('/health', (_, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Servidor iniciado na porta ${PORT}`);
+  console.log('Servidor iniciado:', PORT);
 });
 
-// ======================================
-// MENU TELEGRAM
-// ======================================
+// =====================================
+// PAINEL TELEGRAM
+// =====================================
 
 function isOwner(ctx) {
   return String(ctx.from?.id) === OWNER_ID;
@@ -83,9 +96,9 @@ bot.start(async ctx => {
   );
 });
 
-// ======================================
-// COMANDOS
-// ======================================
+// =====================================
+// COMANDO CONECTAR
+// =====================================
 
 bot.command('conectar', async ctx => {
   if (!isOwner(ctx)) return;
@@ -99,8 +112,7 @@ bot.command('conectar', async ctx => {
   if (!number) {
     return ctx.reply(
       '📱 Envie seu número com DDI e DDD.\n\n' +
-      'Exemplo:\n' +
-      '/conectar 5511999999999'
+      'Exemplo:\n/conectar 5511999999999'
     );
   }
 
@@ -118,6 +130,10 @@ bot.action('connect', async ctx => {
   );
 });
 
+// =====================================
+// STATUS
+// =====================================
+
 bot.command('status', async ctx => {
   if (!isOwner(ctx)) return;
   await showStatus(ctx);
@@ -127,33 +143,24 @@ bot.action('status', async ctx => {
   await ctx.answerCbQuery();
 
   if (!isOwner(ctx)) return;
-
   await showStatus(ctx);
 });
 
 async function showStatus(ctx) {
-  if (sock?.user) {
-    return ctx.reply(
-      '✅ WHATSAPP CONECTADO\n\n' +
-      `Conta: ${sock.user.id}`,
-      mainMenu
-    );
-  }
-
   await ctx.reply(
-    '⚪ WHATSAPP DESCONECTADO\n' +
-    `Estado: ${connectionState}`,
+    sock?.user
+      ? '✅ WHATSAPP CONECTADO\n' + sock.user.id
+      : `⚪ WHATSAPP DESCONECTADO\nEstado: ${connectionState}`,
     mainMenu
   );
 }
 
-// ======================================
+// =====================================
 // DESCONECTAR
-// ======================================
+// =====================================
 
 bot.command('desconectar', async ctx => {
   if (!isOwner(ctx)) return;
-
   await disconnectWhatsApp(ctx);
 });
 
@@ -161,14 +168,13 @@ bot.action('disconnect', async ctx => {
   await ctx.answerCbQuery();
 
   if (!isOwner(ctx)) return;
-
   await disconnectWhatsApp(ctx);
 });
 
 async function disconnectWhatsApp(ctx) {
-  if (pairingBusy) {
+  if (pairingBusy || initializing) {
     return ctx.reply(
-      'Aguarde a solicitação de pareamento terminar.'
+      '⏳ Aguarde a operação atual terminar.'
     );
   }
 
@@ -189,7 +195,7 @@ async function disconnectWhatsApp(ctx) {
           );
         }
       } catch (error) {
-        console.log('Aviso ao fechar:', error.message);
+        console.log('Aviso:', error.message);
       }
     }
 
@@ -199,17 +205,16 @@ async function disconnectWhatsApp(ctx) {
     });
 
     await ctx.reply(
-      '🔌 WHATSAPP DESCONECTADO\n\n' +
-      'Sessão local removida.\n' +
-      'Você pode solicitar um novo pareamento.',
+      '🔌 WhatsApp desconectado.\n' +
+      'Sessão local removida.',
       mainMenu
     );
 
   } catch (error) {
-    console.error('ERRO AO DESCONECTAR:', error);
+    console.error('Erro ao desconectar:', error);
 
     await ctx.reply(
-      'Não foi possível limpar a sessão. Confira os logs.'
+      'Erro ao limpar a sessão. Consulte o Render.'
     );
 
   } finally {
@@ -217,37 +222,24 @@ async function disconnectWhatsApp(ctx) {
   }
 }
 
-// ======================================
-// ESPERAR CONEXÃO
-// ======================================
+// =====================================
+// AGUARDAR SOCKET
+// =====================================
 
-function waitForPairingReady(socket, timeout = 30000) {
+function waitForConnection(socket, timeout = 30000) {
   return new Promise((resolve, reject) => {
     if (socket !== sock) {
       return reject(new Error('Socket substituído.'));
     }
 
-    if (
-      connectionState === 'connecting' ||
-      connectionState === 'open'
-    ) {
-      return resolve();
-    }
-
     const timer = setTimeout(() => {
       socket.ev.off('connection.update', handler);
-
-      reject(
-        new Error(
-          'Tempo esgotado aguardando inicialização do WhatsApp.'
-        )
-      );
+      reject(new Error('Tempo esgotado aguardando conexão.'));
     }, timeout);
 
     function handler(update) {
       if (
         update.connection === 'connecting' ||
-        update.qr ||
         update.connection === 'open'
       ) {
         clearTimeout(timer);
@@ -258,10 +250,7 @@ function waitForPairingReady(socket, timeout = 30000) {
       if (update.connection === 'close') {
         clearTimeout(timer);
         socket.ev.off('connection.update', handler);
-
-        reject(
-          new Error('WhatsApp encerrou a conexão.')
-        );
+        reject(new Error('Conexão encerrada.'));
       }
     }
 
@@ -269,9 +258,9 @@ function waitForPairingReady(socket, timeout = 30000) {
   });
 }
 
-// ======================================
-// CONECTAR WHATSAPP
-// ======================================
+// =====================================
+// INICIAR WHATSAPP
+// =====================================
 
 async function connectWhatsApp() {
   if (sock?.user) return sock;
@@ -288,14 +277,15 @@ async function connectWhatsApp() {
 
     if (state.creds.registered) {
       throw new Error(
-        'Sessão já registrada. Use /desconectar antes de parear novamente.'
+        'Sessão já registrada. Use /desconectar primeiro.'
       );
     }
 
     const { version } =
       await fetchLatestBaileysVersion();
 
-    console.log('Versão Baileys:', version);
+    console.log('Versão do protocolo:', version);
+    console.log('Inicializando Baileys...');
 
     const newSocket = makeWASocket({
       version,
@@ -317,19 +307,13 @@ async function connectWhatsApp() {
     newSocket.ev.on('creds.update', saveCreds);
 
     newSocket.ev.on('connection.update', async update => {
-      const {
-        connection,
-        lastDisconnect
-      } = update;
+      const { connection, lastDisconnect } = update;
 
       if (connection) {
         connectionState = connection;
       }
 
-      console.log(
-        'ESTADO WHATSAPP:',
-        connection || 'atualização'
-      );
+      console.log('ESTADO WHATSAPP:', connection);
 
       if (connection === 'open') {
         console.log('WhatsApp conectado!');
@@ -337,7 +321,7 @@ async function connectWhatsApp() {
         try {
           await bot.telegram.sendMessage(
             OWNER_ID,
-            '✅ WHATSAPP CONECTADO COM SUCESSO!',
+            '✅ WhatsApp conectado com sucesso!',
             mainMenu
           );
         } catch (error) {
@@ -350,7 +334,7 @@ async function connectWhatsApp() {
           lastDisconnect?.error?.output?.statusCode;
 
         console.error(
-          'CONEXÃO ENCERRADA:',
+          'Conexão encerrada:',
           statusCode,
           lastDisconnect?.error?.message
         );
@@ -367,7 +351,7 @@ async function connectWhatsApp() {
         ) {
           setTimeout(() => {
             connectWhatsApp().catch(error => {
-              console.error('ERRO RECONEXÃO:', error);
+              console.error('Erro ao reconectar:', error);
             });
           }, 5000);
         }
@@ -384,15 +368,13 @@ async function connectWhatsApp() {
   }
 }
 
-// ======================================
-// SOLICITAR PAREAMENTO
-// ======================================
+// =====================================
+// PAREAMENTO
+// =====================================
 
 async function pairing(ctx, number) {
   if (pairingBusy) {
-    return ctx.reply(
-      '⏳ Já existe uma solicitação em andamento.'
-    );
+    return ctx.reply('⏳ Pareamento em andamento.');
   }
 
   if (!/^\d{10,15}$/.test(number)) {
@@ -417,10 +399,10 @@ async function pairing(ctx, number) {
 
     const currentSocket = await connectWhatsApp();
 
-    await waitForPairingReady(currentSocket);
+    await waitForConnection(currentSocket);
 
     if (currentSocket !== sock) {
-      throw new Error('Socket não está mais ativo.');
+      throw new Error('Socket não está ativo.');
     }
 
     if (currentSocket.user) {
@@ -428,8 +410,8 @@ async function pairing(ctx, number) {
     }
 
     console.log(
-      'Solicitando código para número:',
-      `***${number.slice(-4)}`
+      'Solicitando código para número terminado em:',
+      number.slice(-4)
     );
 
     const code =
@@ -440,13 +422,12 @@ async function pairing(ctx, number) {
     await ctx.reply(
       '🔐 CÓDIGO DE PAREAMENTO\n\n' +
       `${code}\n\n` +
-      'No WhatsApp:\n\n' +
-      '1. Abra Configurações.\n' +
+      '1. Abra o WhatsApp.\n' +
       '2. Entre em Dispositivos conectados.\n' +
       '3. Toque em Conectar dispositivo.\n' +
       '4. Escolha conectar com número de telefone.\n' +
-      '5. Digite o código apresentado.\n\n' +
-      '⚠️ Não compartilhe seu código.'
+      '5. Digite o código.\n\n' +
+      '⚠️ Não compartilhe esse código.'
     );
 
   } catch (error) {
@@ -456,8 +437,8 @@ async function pairing(ctx, number) {
     );
 
     await ctx.reply(
-      '❌ FALHA NO PAREAMENTO\n\n' +
-      'Consulte os logs do Render para identificar o erro.'
+      '❌ Falha no pareamento.\n\n' +
+      'Consulte os logs do Render.'
     );
 
   } finally {
@@ -465,9 +446,9 @@ async function pairing(ctx, number) {
   }
 }
 
-// ======================================
-// RECEBER NÚMERO PELO TELEGRAM
-// ======================================
+// =====================================
+// RECEBER NÚMERO
+// =====================================
 
 bot.on('text', async ctx => {
   if (!isOwner(ctx)) return;
@@ -478,19 +459,16 @@ bot.on('text', async ctx => {
 
   const number = text.replace(/\D/g, '');
 
-  if (
-    number.length < 10 ||
-    number.length > 15
-  ) {
+  if (number.length < 10 || number.length > 15) {
     return;
   }
 
   await pairing(ctx, number);
 });
 
-// ======================================
-// MENU DE TESTE WHATSAPP
-// ======================================
+// =====================================
+// MENU DE TESTE
+// =====================================
 
 bot.action('testmenu', async ctx => {
   await ctx.answerCbQuery();
@@ -506,12 +484,8 @@ bot.action('testmenu', async ctx => {
       sock.user.id.split(':')[0] + '@s.whatsapp.net';
 
     await sock.sendMessage(jid, {
-      text:
-        '🤖 BOT DE TESTE\n\n' +
-        'Olá! Escolha uma opção abaixo:',
-
+      text: '🤖 BOT DE TESTE\n\nEscolha uma opção:',
       footer: 'Demonstração',
-
       buttons: [
         {
           buttonId: 'services',
@@ -535,24 +509,23 @@ bot.action('testmenu', async ctx => {
           type: 1
         }
       ],
-
       headerType: 1
     });
 
-    await ctx.reply('✅ Menu enviado ao WhatsApp.');
+    await ctx.reply('✅ Menu de teste enviado.');
 
   } catch (error) {
-    console.error('ERRO MENU:', error);
+    console.error('Erro no menu:', error);
 
     await ctx.reply(
-      'Falha ao enviar o menu. Confira os logs.'
+      'Falha ao enviar o menu. Consulte os logs.'
     );
   }
 });
 
-// ======================================
-// INICIAR TELEGRAM
-// ======================================
+// =====================================
+// ERROS E INICIALIZAÇÃO
+// =====================================
 
 bot.catch(error => {
   console.error('ERRO TELEGRAM:', error);
@@ -562,10 +535,5 @@ await bot.launch();
 
 console.log('🤖 TELEGRAM BOT INICIADO!');
 
-process.once('SIGINT', () => {
-  bot.stop('SIGINT');
-});
-
-process.once('SIGTERM', () => {
-  bot.stop('SIGTERM');
-});
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));
