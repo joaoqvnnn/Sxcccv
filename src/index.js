@@ -485,28 +485,33 @@ async function requestPairingCode(currentSocket, number) {
 }
 
 async function handleConnectionUpdate(currentSocket, update) {
-  const { connection, lastDisconnect, qr } = update;
+  const { connection, lastDisconnect } = update;
 
   if (connection) {
     connectionState = connection;
     console.log('WHATSAPP:', connection);
   }
 
-  if (qr && pairingNumber && !pairingRequested) {
-    requestPairingCode(currentSocket, pairingNumber).catch(console.error);
+  // Solicita somente uma vez, quando o socket estiver conectando.
+  if (
+    connection === 'connecting' &&
+    pairingNumber &&
+    !pairingRequested &&
+    currentSocket === sock &&
+    !currentSocket.user
+  ) {
+    requestPairingCode(currentSocket, pairingNumber)
+      .catch(error => {
+        console.error('ERRO NO PAREAMENTO:', error);
+      });
   }
 
   if (connection === 'open') {
     reconnectAttempts = 0;
     pairingNumber = null;
     pairingRequested = false;
-    pairingSocketId = null;
 
     console.log('WHATSAPP CONECTADO:', currentSocket.user?.id);
-
-    if (pairingResolve) {
-      pairingResolve(null);
-    }
 
     await bot.telegram.sendMessage(
       OWNER_ID,
@@ -529,8 +534,6 @@ async function handleConnectionUpdate(currentSocket, update) {
   if (sock === currentSocket) sock = null;
   connectionState = 'close';
 
-  // 515 é reinicialização exigida pelo protocolo.
-  // Mantém a sessão e recria o socket sem apagar credenciais.
   if (
     statusCode === 515 ||
     statusCode === DisconnectReason.restartRequired
@@ -538,7 +541,7 @@ async function handleConnectionUpdate(currentSocket, update) {
     if (!intentionalDisconnect) {
       setTimeout(() => {
         connectWhatsApp().catch(console.error);
-      }, 1200);
+      }, 1500);
     }
     return;
   }
@@ -546,12 +549,11 @@ async function handleConnectionUpdate(currentSocket, update) {
   if (statusCode === DisconnectReason.loggedOut) {
     pairingNumber = null;
     pairingRequested = false;
-
     await clearAuth().catch(console.error);
 
     await bot.telegram.sendMessage(
       OWNER_ID,
-      '⚠️ Sessão encerrada pelo WhatsApp. Será necessário conectar novamente.'
+      '⚠️ Sessão encerrada. Faça um novo pareamento.'
     ).catch(() => {});
 
     return;
@@ -559,7 +561,7 @@ async function handleConnectionUpdate(currentSocket, update) {
 
   if (pairingReject && pairingNumber) {
     pairingReject(
-      new Error(`Conexão encerrada: ${statusCode || 'sem código'}`)
+      new Error(`Conexão encerrada: ${statusCode || 'desconhecido'}`)
     );
   }
 
@@ -575,17 +577,13 @@ async function handleConnectionUpdate(currentSocket, update) {
 
 async function pairWhatsApp(ctx, inputNumber) {
   if (pairingBusy) {
-    return ctx.reply('⏳ Pareamento já está em andamento.');
+    return ctx.reply('⏳ Já existe um pareamento em andamento.');
   }
 
   const number = String(inputNumber || '').replace(/\D/g, '');
 
   if (!/^[1-9]\d{7,14}$/.test(number)) {
-    return ctx.reply(
-      '❌ Número internacional inválido.\n\n' +
-      'Brasil: 5511999999999\n' +
-      'Colômbia: 573180771569'
-    );
+    return ctx.reply('❌ Número internacional inválido.');
   }
 
   if (sock?.user) {
@@ -593,9 +591,7 @@ async function pairWhatsApp(ctx, inputNumber) {
   }
 
   if (sock || initializing) {
-    return ctx.reply(
-      '⚠️ Existe uma sessão em andamento. Aguarde a conexão terminar.'
-    );
+    return ctx.reply('⚠️ Uma conexão já está em andamento.');
   }
 
   pairingBusy = true;
@@ -607,36 +603,33 @@ async function pairWhatsApp(ctx, inputNumber) {
     pairingReject = reject;
   });
 
+  let timeout;
+
   try {
-    await ctx.reply('⏳ Iniciando conexão...');
+    await ctx.reply('⏳ Iniciando conexão com WhatsApp...');
 
-    const currentSocket = await connectWhatsApp();
+    await connectWhatsApp();
 
-    // Solicita uma única vez, na sessão recém-criada.
-    await wait(1500);
-
-    if (currentSocket === sock && !currentSocket.user) {
-      await requestPairingCode(currentSocket, number);
-    }
-
-    const timeout = new Promise((_, reject) => {
-      setTimeout(() => {
-        reject(new Error('Tempo esgotado aguardando o código.'));
+    const timeoutPromise = new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        reject(new Error(
+          'Tempo esgotado. O WhatsApp não liberou o código.'
+        ));
       }, 60000);
     });
 
-    const code = await Promise.race([codePromise, timeout]);
+    const code = await Promise.race([
+      codePromise,
+      timeoutPromise
+    ]);
 
     if (code) {
       await ctx.reply(
         '🔐 CÓDIGO DE PAREAMENTO\n\n' +
         `${code}\n\n` +
-        'No WhatsApp:\n' +
-        '1. Configurações.\n' +
-        '2. Dispositivos conectados.\n' +
-        '3. Conectar dispositivo.\n' +
-        '4. Conectar com número de telefone.\n\n' +
-        'Digite o código enquanto estiver válido.'
+        'Abra o WhatsApp:\n' +
+        'Configurações → Dispositivos conectados → ' +
+        'Conectar dispositivo → Conectar com número de telefone.'
       );
     }
 
@@ -644,11 +637,12 @@ async function pairWhatsApp(ctx, inputNumber) {
     console.error('ERRO PAREAMENTO:', error);
 
     await ctx.reply(
-      '❌ Não foi possível concluir o pareamento.\n\n' +
+      '❌ Não foi possível obter o código.\n\n' +
       error.message
     );
 
   } finally {
+    clearTimeout(timeout);
     pairingBusy = false;
     pairingResolve = null;
     pairingReject = null;
