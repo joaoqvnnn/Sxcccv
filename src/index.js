@@ -2,8 +2,8 @@
 import 'dotenv/config';
 import express from 'express';
 import pino from 'pino';
-import fs from 'node:fs';
-
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { Telegraf, Markup } from 'telegraf';
 
 import makeWASocket, {
@@ -12,28 +12,30 @@ import makeWASocket, {
   fetchLatestBaileysVersion
 } from '@whiskeysockets/baileys';
 
+// ==============================
 // CONFIGURAÇÕES
+// ==============================
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OWNER_ID = String(process.env.OWNER_TELEGRAM_ID || '');
-const SESSION_DIR = process.env.SESSION_DIR || './auth';
+const SESSION_DIR = process.env.SESSION_DIR || '/var/data/auth';
 const PORT = process.env.PORT || 3000;
 
 if (!TOKEN || !OWNER_ID) {
-  throw new Error(
-    'Configure TELEGRAM_BOT_TOKEN e OWNER_TELEGRAM_ID.'
-  );
+  throw new Error('Configure as variáveis do Telegram.');
 }
 
+// ==============================
 // SERVIDOR
+// ==============================
 
 const app = express();
 
-app.get('/', (req, res) => {
+app.get('/', (_, res) => {
   res.send('WhatsApp Test Bot online!');
 });
 
-app.get('/health', (req, res) => {
+app.get('/health', (_, res) => {
   res.json({
     status: 'online',
     whatsapp: Boolean(sock?.user)
@@ -41,40 +43,31 @@ app.get('/health', (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Servidor iniciado na porta ${PORT}`);
+  console.log(`Servidor online na porta ${PORT}`);
 });
 
+// ==============================
 // TELEGRAM
+// ==============================
 
 const bot = new Telegraf(TOKEN);
 
 let sock = null;
+let initializing = null;
 let pairingBusy = false;
-let initializing = false;
+let intentionalDisconnect = false;
+
+const logger = pino({ level: 'warn' });
 
 function isOwner(ctx) {
   return String(ctx.from?.id) === OWNER_ID;
 }
 
 const mainMenu = Markup.inlineKeyboard([
-  [
-    Markup.button.callback(
-      '📱 Conectar WhatsApp',
-      'connect'
-    )
-  ],
-  [
-    Markup.button.callback(
-      '📊 Status',
-      'status'
-    )
-  ],
-  [
-    Markup.button.callback(
-      '🧪 Testar menu',
-      'testmenu'
-    )
-  ]
+  [Markup.button.callback('📱 Conectar WhatsApp', 'connect')],
+  [Markup.button.callback('🔌 Desconectar WhatsApp', 'disconnect')],
+  [Markup.button.callback('📊 Status', 'status')],
+  [Markup.button.callback('🧪 Testar menu', 'testmenu')]
 ]);
 
 bot.start(async ctx => {
@@ -83,19 +76,37 @@ bot.start(async ctx => {
   }
 
   await ctx.reply(
-    '🤖 PAINEL DE TESTE\n\nEscolha uma opção:',
+    '🤖 PAINEL DE CONTROLE\n\nEscolha uma opção:',
     mainMenu
   );
 });
 
+// ==============================
+// COMANDO CONECTAR
+// ==============================
+
 bot.command('conectar', async ctx => {
   if (!isOwner(ctx)) return;
 
-  await ctx.reply(
-    '📱 Envie seu número com DDI e DDD.\n\n' +
-    'Exemplo: 5511999999999'
-  );
+  const number = ctx.message.text
+    .split(' ')
+    .slice(1)
+    .join('')
+    .replace(/\D/g, '');
+
+  if (!number) {
+    return ctx.reply(
+      '📱 Envie seu número internacional.\n\n' +
+      'Exemplo:\n' +
+      '/conectar 5511999999999\n\n' +
+      'Não use +, espaços ou traços.'
+    );
+  }
+
+  await pairing(ctx, number);
 });
+
+// Botão conectar
 
 bot.action('connect', async ctx => {
   await ctx.answerCbQuery();
@@ -103,9 +114,20 @@ bot.action('connect', async ctx => {
   if (!isOwner(ctx)) return;
 
   await ctx.reply(
-    '📱 Envie seu número com DDI e DDD.\n\n' +
-    'Exemplo: 5511999999999'
+    '📱 Digite seu número com DDI e DDD.\n\n' +
+    'Exemplo: 5511999999999\n\n' +
+    'Use somente números.'
   );
+});
+
+// ==============================
+// STATUS
+// ==============================
+
+bot.command('status', async ctx => {
+  if (!isOwner(ctx)) return;
+
+  await showStatus(ctx);
 });
 
 bot.action('status', async ctx => {
@@ -113,57 +135,103 @@ bot.action('status', async ctx => {
 
   if (!isOwner(ctx)) return;
 
+  await showStatus(ctx);
+});
+
+async function showStatus(ctx) {
   if (sock?.user) {
-    await ctx.reply(
-      '✅ WhatsApp conectado!\n\n' +
+    return ctx.reply(
+      '✅ WHATSAPP CONECTADO\n\n' +
       `Conta: ${sock.user.id}`,
       mainMenu
     );
-  } else {
-    await ctx.reply(
-      '⚪ WhatsApp desconectado.',
-      mainMenu
-    );
   }
+
+  await ctx.reply(
+    '⚪ WHATSAPP DESCONECTADO',
+    mainMenu
+  );
+}
+
+// ==============================
+// DESCONECTAR
+// ==============================
+
+bot.command('desconectar', async ctx => {
+  if (!isOwner(ctx)) return;
+
+  await disconnectWhatsApp(ctx);
 });
 
-bot.action('testmenu', async ctx => {
+bot.action('disconnect', async ctx => {
   await ctx.answerCbQuery();
 
   if (!isOwner(ctx)) return;
 
-  if (!sock?.user) {
-    return ctx.reply('Conecte o WhatsApp primeiro.');
-  }
-
-  try {
-    await sendTestMenu();
-
-    await ctx.reply(
-      '✅ Menu de teste enviado para seu WhatsApp.'
-    );
-  } catch (error) {
-    console.error('Erro ao enviar menu:', error);
-
-    await ctx.reply(
-      'Não foi possível enviar o menu.'
-    );
-  }
+  await disconnectWhatsApp(ctx);
 });
 
-// INICIALIZAÇÃO DO WHATSAPP
+async function disconnectWhatsApp(ctx) {
+  intentionalDisconnect = true;
+
+  const oldSocket = sock;
+  sock = null;
+
+  try {
+    if (oldSocket) {
+      try {
+        if (oldSocket.user) {
+          await oldSocket.logout();
+        } else {
+          oldSocket.end(
+            new Error('Desconexão solicitada pelo proprietário.')
+          );
+        }
+      } catch (error) {
+        console.log(
+          'Aviso ao encerrar sessão:',
+          error.message
+        );
+      }
+    }
+
+    // Remove as credenciais antigas para novo pareamento.
+    await fs.rm(SESSION_DIR, {
+      recursive: true,
+      force: true
+    });
+
+    await ctx.reply(
+      '🔌 WHATSAPP DESCONECTADO\n\n' +
+      'Sessão local removida.\n' +
+      'Você poderá solicitar um novo pareamento.',
+      mainMenu
+    );
+
+  } catch (error) {
+    console.error('Erro ao desconectar:', error);
+
+    await ctx.reply(
+      'Não foi possível limpar a sessão. Verifique os logs.'
+    );
+  } finally {
+    intentionalDisconnect = false;
+  }
+}
+
+// ==============================
+// INICIAR SOCKET
+// ==============================
 
 async function connectWhatsApp() {
   if (sock?.user) return sock;
 
   if (initializing) {
-    throw new Error('Inicialização já em andamento.');
+    return initializing;
   }
 
-  initializing = true;
-
-  try {
-    fs.mkdirSync(SESSION_DIR, {
+  initializing = (async () => {
+    await fs.mkdir(SESSION_DIR, {
       recursive: true
     });
 
@@ -173,12 +241,12 @@ async function connectWhatsApp() {
     const { version } =
       await fetchLatestBaileysVersion();
 
+    console.log('Versão Baileys:', version);
+
     const newSocket = makeWASocket({
       version,
       auth: state,
-      logger: pino({
-        level: 'warn'
-      }),
+      logger,
       printQRInTerminal: false,
       browser: [
         'WhatsApp Test Bot',
@@ -191,30 +259,27 @@ async function connectWhatsApp() {
 
     sock = newSocket;
 
-    sock.ev.on('creds.update', saveCreds);
+    newSocket.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('connection.update', async update => {
+    newSocket.ev.on('connection.update', async update => {
       const {
         connection,
         lastDisconnect
       } = update;
 
-      console.log(
-        'Estado da conexão WhatsApp:',
-        connection
-      );
+      console.log('WhatsApp:', connection);
 
       if (connection === 'open') {
-        console.log('WhatsApp conectado!');
+        console.log('WhatsApp conectado com sucesso.');
 
         try {
           await bot.telegram.sendMessage(
             OWNER_ID,
-            '✅ WhatsApp conectado com sucesso!',
+            '✅ WHATSAPP CONECTADO!',
             mainMenu
           );
         } catch (error) {
-          console.error(error);
+          console.error('Telegram:', error.message);
         }
       }
 
@@ -222,7 +287,7 @@ async function connectWhatsApp() {
         const statusCode =
           lastDisconnect?.error?.output?.statusCode;
 
-        console.error(
+        console.log(
           'Conexão encerrada:',
           statusCode,
           lastDisconnect?.error?.message
@@ -233,44 +298,43 @@ async function connectWhatsApp() {
         }
 
         if (
+          !intentionalDisconnect &&
           statusCode !== DisconnectReason.loggedOut
         ) {
           setTimeout(() => {
             connectWhatsApp().catch(error => {
-              console.error(
-                'Erro ao reconectar:',
-                error
-              );
+              console.error('Reconexão:', error);
             });
           }, 5000);
         }
       }
     });
 
-    return sock;
+    return newSocket;
+  })();
 
+  try {
+    return await initializing;
   } finally {
-    initializing = false;
+    initializing = null;
   }
 }
 
-// RECEBIMENTO DO NÚMERO
+// ==============================
+// PAREAMENTO
+// ==============================
 
-bot.on('text', async ctx => {
-  if (!isOwner(ctx)) return;
-
-  const number = ctx.message.text.replace(/\D/g, '');
-
-  if (
-    number.length < 10 ||
-    number.length > 15
-  ) {
-    return;
-  }
-
+async function pairing(ctx, number) {
   if (pairingBusy) {
     return ctx.reply(
-      '⏳ Já existe um pareamento em andamento.'
+      '⏳ Já existe uma solicitação de pareamento.'
+    );
+  }
+
+  if (!/^\d{10,15}$/.test(number)) {
+    return ctx.reply(
+      '❌ Número inválido.\n' +
+      'Use DDI + DDD + número, somente dígitos.'
     );
   }
 
@@ -279,8 +343,8 @@ bot.on('text', async ctx => {
   try {
     if (sock?.user) {
       return ctx.reply(
-        '✅ WhatsApp já está conectado!',
-        mainMenu
+        '✅ Já existe um WhatsApp conectado.\n' +
+        'Use /desconectar antes de conectar outro.'
       );
     }
 
@@ -290,16 +354,26 @@ bot.on('text', async ctx => {
 
     const currentSocket = await connectWhatsApp();
 
-    // Aguarda a inicialização do socket.
+    // Aguarda a abertura do transporte.
     await new Promise(resolve =>
-      setTimeout(resolve, 3000)
+      setTimeout(resolve, 5000)
     );
 
+    if (currentSocket !== sock) {
+      throw new Error('Socket foi encerrado durante o pareamento.');
+    }
+
     if (currentSocket.user) {
-      return ctx.reply(
-        '✅ WhatsApp já está conectado!'
+      return ctx.reply('✅ WhatsApp já conectado!');
+    }
+
+    if (currentSocket.authState?.creds?.registered) {
+      throw new Error(
+        'Sessão já registrada. Use /desconectar e tente novamente.'
       );
     }
+
+    console.log('Solicitando código de pareamento...');
 
     const code =
       await currentSocket.requestPairingCode(number);
@@ -312,8 +386,8 @@ bot.on('text', async ctx => {
       '2. Entre em Dispositivos conectados.\n' +
       '3. Toque em Conectar dispositivo.\n' +
       '4. Escolha conectar com número de telefone.\n' +
-      '5. Digite o código apresentado.\n\n' +
-      '⚠️ Não compartilhe seu código.'
+      '5. Digite o código recebido.\n\n' +
+      '⚠️ Não compartilhe o código.'
     );
 
   } catch (error) {
@@ -324,80 +398,100 @@ bot.on('text', async ctx => {
 
     await ctx.reply(
       '❌ Não foi possível gerar o código.\n\n' +
-      'Consulte os logs do Render para identificar o erro.'
+      'Consulte os logs do Render para identificar o motivo.'
     );
 
   } finally {
     pairingBusy = false;
   }
+}
+
+// Receber número enviado depois do botão Conectar.
+
+bot.on('text', async ctx => {
+  if (!isOwner(ctx)) return;
+
+  const text = ctx.message.text.trim();
+
+  if (text.startsWith('/')) return;
+
+  const number = text.replace(/\D/g, '');
+
+  if (number.length < 10 || number.length > 15) {
+    return;
+  }
+
+  await pairing(ctx, number);
 });
 
+// ==============================
 // MENU DE TESTE
+// ==============================
 
-async function sendTestMenu() {
+bot.action('testmenu', async ctx => {
+  await ctx.answerCbQuery();
+
+  if (!isOwner(ctx)) return;
+
   if (!sock?.user) {
-    throw new Error('WhatsApp desconectado.');
+    return ctx.reply('Conecte o WhatsApp primeiro.');
   }
 
   const jid =
     sock.user.id.split(':')[0] + '@s.whatsapp.net';
 
-  await sock.sendMessage(jid, {
-    text:
-      '🤖 BOT DE TESTE\n\n' +
-      'Olá! Escolha uma opção abaixo:',
-
-    footer: 'Demonstração',
-
-    buttons: [
-      {
-        buttonId: 'services',
-        buttonText: {
-          displayText: '🛍️ Assinaturas Premium'
+  try {
+    await sock.sendMessage(jid, {
+      text: '🤖 BOT DE TESTE\n\nEscolha uma opção:',
+      footer: 'Demonstração',
+      buttons: [
+        {
+          buttonId: 'services',
+          buttonText: {
+            displayText: '🛍️ Assinaturas Premium'
+          },
+          type: 1
         },
-        type: 1
-      },
-      {
-        buttonId: 'account',
-        buttonText: {
-          displayText: '👤 Minha conta'
+        {
+          buttonId: 'account',
+          buttonText: {
+            displayText: '👤 Minha conta'
+          },
+          type: 1
         },
-        type: 1
-      },
-      {
-        buttonId: 'support',
-        buttonText: {
-          displayText: '🆘 Contato do Suporte'
-        },
-        type: 1
-      }
-    ],
+        {
+          buttonId: 'support',
+          buttonText: {
+            displayText: '🆘 Suporte'
+          },
+          type: 1
+        }
+      ],
+      headerType: 1
+    });
 
-    headerType: 1
-  });
-}
+    await ctx.reply('✅ Menu de teste enviado.');
 
-// TRATAMENTO DE ERROS
+  } catch (error) {
+    console.error('Erro no menu:', error);
+
+    await ctx.reply(
+      'Falha ao enviar o menu. Verifique os logs.'
+    );
+  }
+});
+
+// ==============================
+// ERROS E INICIALIZAÇÃO
+// ==============================
 
 bot.catch(error => {
-  console.error(
-    'ERRO NO TELEGRAM:',
-    error
-  );
+  console.error('ERRO TELEGRAM:', error);
 });
 
-// INICIAR BOT
+await bot.launch();
 
-bot.launch();
+console.log('🤖 BOT TELEGRAM INICIADO!');
 
-console.log(
-  '🤖 Telegram Test Bot iniciado!'
-);
-
-process.once('SIGINT', () => {
-  bot.stop('SIGINT');
-});
-
-process.once('SIGTERM', () => {
-  bot.stop('SIGTERM');
-});
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));
