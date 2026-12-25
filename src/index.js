@@ -77,6 +77,7 @@ let pairingResolve = null;
 let pairingReject = null;
 let pairingSocketId = null;
 let pairingRequested = false;
+let pairingRequestPromise = null;
 
 let contacts = {};
 let orders = {};
@@ -431,57 +432,56 @@ async function connectWhatsApp() {
 // PAREAMENTO
 // ======================================================
 
-async function requestPairingCode(currentSocket, number) {
+async function requestPairingOnce(currentSocket, number) {
   if (pairingRequested) return null;
+  if (pairingRequestPromise) return pairingRequestPromise;
   if (currentSocket !== sock) return null;
   if (currentSocket.user) return null;
 
   pairingRequested = true;
   pairingSocketId = currentSocket;
 
-  try {
-    console.log('Solicitando código de pareamento...');
+  pairingRequestPromise = (async () => {
+    try {
+      console.log('Solicitando código de pareamento...');
 
-    const code = await currentSocket.requestPairingCode(number);
+      const code = await currentSocket.requestPairingCode(number);
 
-    if (currentSocket !== sock) {
-      throw new Error('Sessão alterada durante o pareamento.');
+      console.log('Código de pareamento gerado:', code);
+
+      if (currentSocket !== sock) {
+        throw new Error('Sessão alterada durante o pareamento.');
+      }
+
+      if (!code) {
+        throw new Error('WhatsApp não retornou um código.');
+      }
+
+      return code;
+
+    } catch (error) {
+      const message = String(error?.message || error);
+
+      console.error('PAREAMENTO RECUSADO:', message);
+
+      if (
+        message.includes('rate-overlimit') ||
+        error?.data === 429 ||
+        error?.output?.statusCode === 429
+      ) {
+        throw new Error(
+          'WhatsApp limitou as solicitações. Aguarde antes de tentar novamente.'
+        );
+      }
+
+      throw error;
+
+    } finally {
+      pairingRequestPromise = null;
     }
+  })();
 
-    if (!code) {
-      throw new Error('WhatsApp não retornou um código.');
-    }
-
-    console.log('Código de pareamento recebido.');
-
-    pairingResolve?.(code);
-
-    return code;
-
-  } catch (error) {
-    const message = String(error?.message || error);
-
-    console.error('PAREAMENTO RECUSADO:', message);
-
-    pairingRequested = false;
-
-    if (
-      message.includes('rate-overlimit') ||
-      error?.data === 429
-    ) {
-      pairingReject?.(
-        new Error(
-          'WhatsApp aplicou limite de solicitações. Aguarde antes de tentar novamente.'
-        )
-      );
-
-      return null;
-    }
-
-    pairingReject?.(error);
-
-    return null;
-  }
+  return pairingRequestPromise;
 }
 
 async function handleConnectionUpdate(currentSocket, update) {
@@ -500,9 +500,15 @@ async function handleConnectionUpdate(currentSocket, update) {
     currentSocket === sock &&
     !currentSocket.user
   ) {
-    requestPairingCode(currentSocket, pairingNumber)
+    requestPairingOnce(currentSocket, pairingNumber)
+      .then(code => {
+        if (code) {
+          pairingResolve?.(code);
+        }
+      })
       .catch(error => {
         console.error('ERRO NO PAREAMENTO:', error);
+        pairingReject?.(error);
       });
   }
 
@@ -526,10 +532,10 @@ async function handleConnectionUpdate(currentSocket, update) {
   const error = lastDisconnect?.error;
   const statusCode = error?.output?.statusCode;
 
-  console.error('CONEXÃO ENCERRADA:', {
-    statusCode,
-    message: error?.message
-  });
+  console.error(
+    'WhatsApp encerrou a conexão:',
+    { statusCode, error: lastDisconnect?.error }
+  );
 
   if (sock === currentSocket) sock = null;
   connectionState = 'close';
@@ -590,10 +596,6 @@ async function pairWhatsApp(ctx, inputNumber) {
     return ctx.reply('✅ WhatsApp já está conectado.');
   }
 
-  if (sock || initializing) {
-    return ctx.reply('⚠️ Uma conexão já está em andamento.');
-  }
-
   pairingBusy = true;
   pairingNumber = number;
   pairingRequested = false;
@@ -608,7 +610,30 @@ async function pairWhatsApp(ctx, inputNumber) {
   try {
     await ctx.reply('⏳ Iniciando conexão com WhatsApp...');
 
+    // Cria um único socket. Se já existir um em connecting, reutiliza.
     await connectWhatsApp();
+
+    // Fallback: se o socket já estava em connecting antes do pairWhatsApp
+    // ser chamado, o evento 'connecting' pode não disparar novamente.
+    // Aguarda um pouco e dispara manualmente se ninguém pediu ainda.
+    await wait(1000);
+
+    if (
+      sock &&
+      !sock.user &&
+      pairingNumber &&
+      !pairingRequested &&
+      !pairingRequestPromise
+    ) {
+      requestPairingOnce(sock, pairingNumber)
+        .then(code => {
+          if (code) pairingResolve?.(code);
+        })
+        .catch(error => {
+          console.error('ERRO NO PAREAMENTO (fallback):', error);
+          pairingReject?.(error);
+        });
+    }
 
     const timeoutPromise = new Promise((_, reject) => {
       timeout = setTimeout(() => {
@@ -1733,7 +1758,7 @@ try {
     console.log('Sessão salva encontrada. Reconectando...');
     await connectWhatsApp();
   } else {
-    console.log('Aguardando pareamento pelo Telegram.');
+    console.log('WhatsApp ainda não pareado. Aguardando /conectar no Telegram.');
   }
 } catch (error) {
   console.error('ERRO RECUPERANDO SESSÃO:', error);
