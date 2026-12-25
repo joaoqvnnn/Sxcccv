@@ -1,0 +1,26 @@
+
+services:
+  - type: web
+    name: whatsapp-test-bot
+    runtime: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm start
+
+    disk:
+      name: whatsapp-session
+      mountPath: /var/data
+      sizeGB: 1
+
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+
+      - key: SESSION_DIR
+        value: /var/data/auth
+
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+      - key: OWNER_TELEGRAM_ID
+        sync: false
