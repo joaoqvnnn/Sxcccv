@@ -1,8 +1,8 @@
 
 {
   "name": "bellamy-whatsapp-bot",
-  "version": "1.0.0",
-  "description": "Bot WhatsApp com Baileys, Telegram e Supabase",
+  "version": "2.0.0",
+  "description": "Bellamy Store - WhatsApp e Telegram",
   "main": "src/index.js",
   "type": "module",
   "scripts": {
@@ -13,13 +13,10 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.0",
-    "@whiskeysockets/baileys": "^6.7.18",
+    "@whiskeysockets/baileys": "^7.2.4",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "node-telegram-bot-api": "^0.66.0",
-    "pdfkit": "^0.16.0",
     "pino": "^9.6.0",
-    "qrcode": "^1.5.4",
     "telegraf": "^4.16.3"
   }
 }
