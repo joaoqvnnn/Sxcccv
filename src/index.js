@@ -42,7 +42,7 @@ if (!TOKEN || !OWNER_ID || !SUPABASE_URL || !SUPABASE_KEY) {
 }
 
 if (typeof makeWASocket !== 'function') {
-  throw new Error('Baileys não encontrado.');
+  throw new Error('Baileys makeWASocket não encontrado.');
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -56,12 +56,15 @@ const logger = pino({ level: 'warn' });
 const bot = new Telegraf(TOKEN);
 const app = express();
 
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 // ======================================================
 // ESTADO
 // ======================================================
 
 let sock = null;
 let initializing = null;
+
 let pairingBusy = false;
 let pendingPairingNumber = null;
 let pairingCodeRequested = false;
@@ -77,8 +80,6 @@ let contacts = {};
 let broadcastDraft = null;
 let broadcastRunning = false;
 let stopBroadcastRequested = false;
-
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ======================================================
 // PRODUTOS
@@ -285,6 +286,14 @@ function authorizedContacts() {
     .map(([jid, c]) => ({ jid, ...c }));
 }
 
+function isIndividualJid(jid) {
+  return typeof jid === 'string' &&
+    (
+      jid.endsWith('@s.whatsapp.net') ||
+      jid.endsWith('@lid')
+    );
+}
+
 // ======================================================
 // SERVIDOR
 // ======================================================
@@ -431,7 +440,6 @@ async function handleConnectionUpdate(newSocket, update) {
       );
 
       console.log('Código de pareamento gerado.');
-
       pairingCodeResolve?.(code);
 
     } catch (error) {
@@ -517,7 +525,7 @@ async function handleConnectionUpdate(newSocket, update) {
 
 async function pairWhatsApp(ctx, inputNumber) {
   if (pairingBusy) {
-    return ctx.reply('⏳ Pareamento já em andamento.');
+    return ctx.reply('⏳ Já existe um pareamento em andamento.');
   }
 
   const number = String(inputNumber || '').replace(/\D/g, '');
@@ -666,37 +674,46 @@ bot.action('disconnect', async ctx => {
 });
 
 // ======================================================
-// WHATSAPP - MENU PRINCIPAL
+// WHATSAPP - ENVIO
 // ======================================================
 
 async function sendText(jid, text) {
-  if (!sock?.user) throw new Error('WhatsApp não conectado.');
+  if (!sock?.user) {
+    throw new Error('WhatsApp não conectado.');
+  }
+
+  if (!isIndividualJid(jid)) {
+    throw new Error(`JID inválido: ${jid}`);
+  }
+
   return sock.sendMessage(jid, { text });
 }
 
-async function sendMainMenu(jid) {
-  const menu =
-    '🤖 *BELLAMY STORE*\n\n' +
-    'Olá! Seja bem-vindo à nossa loja.\n\n' +
-    '━━━━━━━━━━━━━━━━━━\n' +
-    '🛍️ *MENU PRINCIPAL*\n' +
-    '━━━━━━━━━━━━━━━━━━\n\n' +
-    '1️⃣ *Adicionar saldo*\n' +
-    'Digite SALDO para acessar.\n\n' +
-    '2️⃣ *Assinaturas Premium*\n' +
-    'Digite SERVIÇOS para visualizar o catálogo.\n\n' +
-    '3️⃣ *Minha conta*\n' +
-    'Digite CONTA para consultar sua conta.\n\n' +
-    '4️⃣ *Área do associado*\n' +
-    'Digite ASSOCIADO para acessar.\n\n' +
-    '5️⃣ *Contato do suporte*\n' +
-    'Digite SUPORTE para atendimento.\n\n' +
-    '━━━━━━━━━━━━━━━━━━\n' +
-    '📢 Para receber promoções, envie PROMO.\n' +
-    'Para cancelar, envie SAIR.';
+// ======================================================
+// MENU PRINCIPAL
+// ======================================================
 
+async function sendMainMenu(jid) {
   await sock.sendMessage(jid, {
-    text: menu
+    text:
+      '🤖 *BELLAMY STORE*\n\n' +
+      'Olá! Seja bem-vindo à nossa loja.\n\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      '🛍️ *MENU PRINCIPAL*\n' +
+      '━━━━━━━━━━━━━━━━━━\n\n' +
+      '1️⃣ *Adicionar saldo*\n' +
+      'Digite SALDO para acessar.\n\n' +
+      '2️⃣ *Assinaturas Premium*\n' +
+      'Digite SERVIÇOS para visualizar o catálogo.\n\n' +
+      '3️⃣ *Minha conta*\n' +
+      'Digite CONTA para consultar sua conta.\n\n' +
+      '4️⃣ *Área do associado*\n' +
+      'Digite ASSOCIADO para acessar.\n\n' +
+      '5️⃣ *Contato do suporte*\n' +
+      'Digite SUPORTE para atendimento.\n\n' +
+      '━━━━━━━━━━━━━━━━━━\n' +
+      '📢 Para receber promoções, envie PROMO.\n' +
+      'Para cancelar, envie SAIR.'
   });
 }
 
@@ -711,23 +728,23 @@ async function sendCatalog(jid) {
     `📦 Estoque: ${p.stock}`
   ).join('\n\n');
 
-  await sock.sendMessage(jid, {
-    text:
-      '🛍️ *CATÁLOGO BELLAMY STORE*\n\n' +
-      `${list}\n\n` +
-      'Digite o número do produto para ver os detalhes.'
-  });
+  await sendText(
+    jid,
+    '🛍️ *CATÁLOGO BELLAMY STORE*\n\n' +
+    `${list}\n\n` +
+    'Digite o número do produto para ver os detalhes.'
+  );
 }
 
 async function sendProductDetails(jid, product) {
-  await sock.sendMessage(jid, {
-    text:
-      `📦 *${product.name}*\n\n` +
-      `${product.description}\n\n` +
-      `💰 Preço: ${money(product.price)}\n` +
-      `📦 Estoque: ${product.stock}\n\n` +
-      `Para continuar, envie COMPRAR ${product.id}.`
-  });
+  await sendText(
+    jid,
+    `📦 *${product.name}*\n\n` +
+    `${product.description}\n\n` +
+    `💰 Preço: ${money(product.price)}\n` +
+    `📦 Estoque: ${product.stock}\n\n` +
+    `Para continuar, envie COMPRAR ${product.id}.`
+  );
 }
 
 // ======================================================
@@ -750,8 +767,7 @@ async function handleAction(jid, action) {
       jid,
       '👤 *MINHA CONTA*\n\n' +
       `WhatsApp: ${jid.split('@')[0]}\n` +
-      'Saldo: R$ 0,00\n' +
-      'Pedidos: 0'
+      'Saldo: R$ 0,00\nPedidos: 0'
     );
     return true;
   }
@@ -825,18 +841,29 @@ async function unsubscribeContact(jid) {
   await saveContacts();
 }
 
+// ======================================================
+// IDENTIFICAÇÃO DE CONTATOS - LID E TELEFONE
+// ======================================================
+
 function getContactJid(message) {
   const key = message.key || {};
 
-  return [
-    key.remoteJid,
+  // Prefere o JID alternativo com telefone.
+  // Se não existir, aceita o LID.
+  const candidates = [
     key.remoteJidAlt,
-    key.participant,
-    key.participantAlt
-  ].find(jid =>
-    typeof jid === 'string' &&
-    jid.endsWith('@s.whatsapp.net')
-  ) || null;
+    key.remoteJid,
+    key.participantAlt,
+    key.participant
+  ];
+
+  for (const jid of candidates) {
+    if (isIndividualJid(jid)) {
+      return jid;
+    }
+  }
+
+  return null;
 }
 
 // ======================================================
@@ -875,6 +902,7 @@ function extractText(message) {
     content.listResponseMessage?.singleSelectReply?.selectedRowId ||
     content.templateButtonReplyMessage?.selectedDisplayText ||
     content.templateButtonReplyMessage?.selectedId ||
+    content.interactiveResponseMessage?.body?.text ||
     ''
   );
 }
@@ -896,8 +924,6 @@ function extractAction(message) {
 // ======================================================
 
 async function processIncomingMessages(socket, event) {
-  // Processa notificações recebidas, sem ignorar mensagens
-  // apenas porque o evento não veio com o tipo esperado.
   if (!event?.messages?.length) return;
 
   for (const message of event.messages) {
@@ -905,8 +931,16 @@ async function processIncomingMessages(socket, event) {
       if (!message.message || message.key?.fromMe) continue;
 
       const jid = getContactJid(message);
+
       if (!jid) {
-        console.log('Mensagem sem JID individual reconhecido.');
+        console.log('MENSAGEM SEM JID INDIVIDUAL:', {
+          remoteJid: message.key?.remoteJid,
+          remoteJidAlt: message.key?.remoteJidAlt,
+          participant: message.key?.participant,
+          participantAlt: message.key?.participantAlt,
+          messageType: Object.keys(message.message || {})
+        });
+
         continue;
       }
 
@@ -923,14 +957,14 @@ async function processIncomingMessages(socket, event) {
 
       if (!text && !action) continue;
 
-      // CANCELAR PROMOÇÕES
+      // SAIR DAS PROMOÇÕES
       if (['sair', 'parar', 'cancelar promo'].includes(text)) {
         await unsubscribeContact(jid);
         await sendText(jid, '✅ Você não receberá mais promoções.');
         continue;
       }
 
-      // AUTORIZAR PROMOÇÕES
+      // ENTRAR NAS PROMOÇÕES
       if (['promo', 'quero promo'].includes(text)) {
         await subscribeContact(jid);
         await sendText(
@@ -940,12 +974,12 @@ async function processIncomingMessages(socket, event) {
         continue;
       }
 
-      // RESPOSTAS DE BOTÕES
+      // AÇÕES DE BOTÕES
       if (action && await handleAction(jid, action)) {
         continue;
       }
 
-      // MENU PRINCIPAL
+      // MENU
       if ([
         'oi',
         'ola',
@@ -1009,7 +1043,7 @@ async function processIncomingMessages(socket, event) {
         continue;
       }
 
-      // COMPRAR
+      // COMPRAR PRODUTO
       if (text.startsWith('comprar ')) {
         const product = getProduct(text.slice(8).trim());
 
@@ -1022,7 +1056,7 @@ async function processIncomingMessages(socket, event) {
         continue;
       }
 
-      // SELEÇÃO NUMÉRICA DO CATÁLOGO
+      // SELEÇÃO NUMÉRICA
       const number = Number(text);
 
       if (
@@ -1139,7 +1173,6 @@ bot.on('text', async ctx => {
   if (draft.step === 'name') {
     card.name = text;
     draft.step = 'price';
-
     return ctx.reply('💰 Informe o preço. Exemplo: 19,90');
   }
 
@@ -1301,8 +1334,8 @@ bot.action('broadcast_cancel', async ctx => {
 async function sendCampaignProducts(jid, campaign) {
   if (!sock?.user) throw new Error('WhatsApp desconectado.');
 
-  // Envio individual de cada produto.
-  // Não é um carrossel nativo deslizável.
+  // Cada produto é enviado individualmente.
+  // Este formato não é um carrossel nativo deslizável.
 
   for (let i = 0; i < campaign.cards.length; i++) {
     const card = campaign.cards[i];
