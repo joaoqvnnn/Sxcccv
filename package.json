@@ -7,7 +7,7 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "baileys-neo": "^3.7.2",
+    "@whiskeysockets/baileys": "^7.2.4",
     "axios": "^1.7.9",
     "express": "^4.21.2",
     "node-cron": "^4.2.0",
