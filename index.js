@@ -11,12 +11,10 @@ const pino = require('pino');
 const express = require('express');
 const cron = require('node-cron');
 const fs = require('fs');
-const axios = require('axios'); // Necessário para baixar as imagens
+const axios = require('axios');
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
-const WHATSAPP_NUMBER = (process.env.WHATSAPP_NUMBER || '').replace(/\D/g, '');
-const TEST_NUMBER = (process.env.TEST_NUMBER || WHATSAPP_NUMBER).replace(/\D/g, '');
 const PORT = process.env.PORT || 3000;
 
 const CONFIG_FILE = 'promo_config.json';
@@ -44,11 +42,13 @@ const bot = new Telegraf(TELEGRAM_BOT_TOKEN);
 let sock = null;
 let isConnected = false;
 let pairingCodeRequested = false;
-let connectionLock = false; // Evita múltiplas conexões simultâneas
+let connectionLock = false;
+let reconnectAttempts = 0;
 const userState = {};
 
-async function connectToWhatsApp() {
-    if (connectionLock || isConnected) return; // Evita duplicidade
+// Função de conexão com configurações de keep-alive e backoff
+async function connectToWhatsApp(phoneNumber = null) {
+    if (connectionLock) return;
     connectionLock = true;
     pairingCodeRequested = false;
 
@@ -60,7 +60,10 @@ async function connectToWhatsApp() {
         auth: state,
         logger: pino({ level: 'silent' }),
         browser: Browsers.macOS('Chrome'),
-        autoConnect: false
+        autoConnect: false,
+        connectTimeoutMs: 60000, // Aumenta timeout de conexão
+        keepAliveIntervalMs: 30000, // Envia ping a cada 30s
+        defaultQueryTimeoutMs: 60000,
     });
 
     sock.ev.on('creds.update', saveCreds);
@@ -71,31 +74,40 @@ async function connectToWhatsApp() {
         if (qr && !pairingCodeRequested && !sock.authState.creds.registered) {
             pairingCodeRequested = true;
             try {
-                const code = await sock.requestPairingCode(WHATSAPP_NUMBER);
-                if (ADMIN_CHAT_ID) {
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, `🔑 *Código:* \`${code}\``, { parse_mode: 'Markdown' });
+                const numberToPair = phoneNumber || (userState[ADMIN_CHAT_ID]?.phoneNumber);
+                if (!numberToPair) {
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Nenhum número informado. Use /pair e envie o número.');
+                    pairingCodeRequested = false;
+                    return;
                 }
+                const code = await sock.requestPairingCode(numberToPair.replace(/\D/g, ''));
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `🔑 *Código de Pareamento:* \`${code}\`\n\nDigite no WhatsApp: Aparelhos Conectados > Conectar com número de telefone.`, { parse_mode: 'Markdown' });
             } catch (error) {
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro ao gerar código: ${error.message}`);
                 pairingCodeRequested = false;
-                if (ADMIN_CHAT_ID) await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro no pareamento: ${error.message}`);
             }
         }
 
         if (connection === 'open') {
             isConnected = true;
             connectionLock = false;
+            reconnectAttempts = 0;
             pairingCodeRequested = false;
-            if (ADMIN_CHAT_ID) await bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ WhatsApp conectado com sucesso!');
+            await bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ WhatsApp conectado com sucesso!');
         }
 
         if (connection === 'close') {
             isConnected = false;
             connectionLock = false;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
-            // Código 515 é normal após pareamento. Só reconecta se não for logout.
-            if (statusCode !== DisconnectReason.loggedOut) {
-                setTimeout(() => connectToWhatsApp(), 5000);
-            } else if (ADMIN_CHAT_ID) {
+            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+            if (shouldReconnect) {
+                reconnectAttempts++;
+                const delay = Math.min(5000 * Math.pow(2, reconnectAttempts - 1), 60000); // Backoff exponencial
+                console.log(`Reconectando em ${delay}ms...`);
+                setTimeout(() => connectToWhatsApp(phoneNumber), delay);
+            } else {
                 await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão desconectada. Apague auth_info_baileys e pareie novamente.');
             }
         }
@@ -104,13 +116,13 @@ async function connectToWhatsApp() {
     sock.connect();
 }
 
-// Baixa a imagem como Buffer para evitar o erro "fetch failed"
+// Função para baixar imagem como Buffer
 async function downloadImageAsBuffer(url) {
     const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 30000 });
     return Buffer.from(response.data, 'binary');
 }
 
-// Envio garantido: baixa as imagens e envia cada card com botão
+// Envio de cards com botões
 async function sendCardsWithButtons(jid, config) {
     if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
     await sock.sendMessage(jid, { text: `*${config.title}*\n${config.footer}` });
@@ -127,10 +139,7 @@ async function sendCardsWithButtons(jid, config) {
                 }]
             });
         } catch (e) {
-            // Fallback: envia texto com o link caso a imagem falhe
-            await sock.sendMessage(jid, {
-                text: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
-            });
+            await sock.sendMessage(jid, { text: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}` });
         }
         await new Promise(r => setTimeout(r, 800));
     }
@@ -143,19 +152,19 @@ function parseNumbers(text) {
 // ---- COMANDOS TELEGRAM ----
 bot.start(async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
-    await ctx.reply(`🤖 *Painel WhatsApp Promo*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\nComandos: /pair, /status, /cards, /testbotoes, /broadcast, /schedule`, { parse_mode: 'Markdown' });
+    await ctx.reply(`🤖 *Painel WhatsApp Promo*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\nComandos:\n/pair - Iniciar pareamento (envie o número)\n/status - Ver status\n/cards - Gerenciar cards\n/testbotoes - Enviar teste\n/broadcast - Disparar para lista\n/schedule - Agendar envio`, { parse_mode: 'Markdown' });
 });
 
 bot.command('pair', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (isConnected) return ctx.reply('✅ Já conectado.');
-    await ctx.reply('🔄 Iniciando pareamento...');
-    connectToWhatsApp();
+    userState[ctx.from.id] = { action: 'awaiting_phone' };
+    await ctx.reply('📱 *Envie o número do WhatsApp* que deseja conectar (com DDI, apenas números):\n\nExemplo: `5511999999999`', { parse_mode: 'Markdown' });
 });
 
 bot.command('status', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nNúmero: ${WHATSAPP_NUMBER}`);
+    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}`);
 });
 
 bot.command('cards', async (ctx) => {
@@ -180,9 +189,10 @@ bot.command('card', async (ctx) => {
 bot.command('testbotoes', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
-    if (!TEST_NUMBER) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    const testNumber = (process.env.TEST_NUMBER || '').replace(/\D/g, '');
+    if (!testNumber) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
     try {
-        await sendCardsWithButtons(`${TEST_NUMBER}@s.whatsapp.net`, promoConfig);
+        await sendCardsWithButtons(`${testNumber}@s.whatsapp.net`, promoConfig);
         await ctx.reply('✅ Cards com botões enviados!');
     } catch (e) { await ctx.reply(`❌ Erro: ${e.message}`); }
 });
@@ -211,6 +221,14 @@ bot.on('text', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const state = userState[ctx.from.id];
     if (!state) return;
+
+    if (state.action === 'awaiting_phone') {
+        delete userState[ctx.from.id];
+        const phone = ctx.message.text.replace(/\D/g, '');
+        if (phone.length < 10) return ctx.reply('❌ Número inválido. Envie com DDI, ex: 5511999999999');
+        await ctx.reply('🔄 Iniciando conexão e gerando código...');
+        connectToWhatsApp(phone);
+    }
 
     if (state.action === 'broadcast') {
         delete userState[ctx.from.id];
@@ -243,13 +261,15 @@ bot.on('text', async (ctx) => {
     }
 });
 
+// Servidor Express para manter o Render acordado
 const app = express();
 app.get('/', (req, res) => res.send(`Bot rodando. Conectado: ${isConnected}`));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
 
+// Inicia o bot e a conexão
 bot.launch().then(() => console.log('Bot Telegram iniciado.'));
-connectToWhatsApp();
+// A conexão inicial não é mais automática. Use /pair no Telegram.
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
