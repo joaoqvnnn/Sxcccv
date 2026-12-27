@@ -1,36 +1,57 @@
-// 1. IMPORTAÇÕES
 const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
     Browsers,
-    fetchLatestBaileysVersion
+    fetchLatestBaileysVersion,
+    proto
 } = require('@whiskeysockets/baileys');
 const { Telegraf } = require('telegraf');
 const pino = require('pino');
 const express = require('express');
 const cron = require('node-cron');
+const fs = require('fs');
+const axios = require('axios'); // Necessário para baixar as imagens
 
-// 2. CONFIGURAÇÕES (via variáveis de ambiente do Render)
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID;
-const WHATSAPP_NUMBER = process.env.WHATSAPP_NUMBER?.replace(/\D/g, ''); // Apenas dígitos
-const TEST_NUMBER = process.env.TEST_NUMBER?.replace(/\D/g, '');
+const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
+const WHATSAPP_NUMBER = (process.env.WHATSAPP_NUMBER || '').replace(/\D/g, '');
+const TEST_NUMBER = (process.env.TEST_NUMBER || WHATSAPP_NUMBER).replace(/\D/g, '');
 const PORT = process.env.PORT || 3000;
 
-// 3. INICIALIZAÇÃO DO BOT DO TELEGRAM
-const bot = new Telegraf(TELEGRAM_BOT_TOKEN);
+const CONFIG_FILE = 'promo_config.json';
 
-// 4. ESTADO GLOBAL DO WHATSAPP
+let promoConfig = {
+    title: '🔥 Streamings Grátis / Promoções',
+    footer: 'Deslize para o lado 👉',
+    cards: [
+        { imageUrl: 'https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=800', text: 'Netflix Grátis', buttonText: 'Assinar Agora', buttonUrl: 'https://seu-link.com/netflix' },
+        { imageUrl: 'https://images.unsplash.com/photo-1614680376593-902f74cf0d41?w=800', text: 'Spotify Premium', buttonText: 'Ouvir Agora', buttonUrl: 'https://seu-link.com/spotify' },
+        { imageUrl: 'https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=800', text: 'Disney+', buttonText: 'Ver Promoção', buttonUrl: 'https://seu-link.com/disney' },
+        { imageUrl: 'https://images.unsplash.com/photo-1593784991095-a205069470b6?w=800', text: 'HBO Max', buttonText: 'Aproveitar', buttonUrl: 'https://seu-link.com/hbo' },
+        { imageUrl: 'https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=800', text: 'Prime Video', buttonText: 'Conhecer', buttonUrl: 'https://seu-link.com/prime' },
+        { imageUrl: 'https://images.unsplash.com/photo-1611162616475-46b635cb6868?w=800', text: 'Apple TV+', buttonText: 'Saiba Mais', buttonUrl: 'https://seu-link.com/appletv' },
+        { imageUrl: 'https://images.unsplash.com/photo-1611162618071-b39a2ec055fb?w=800', text: 'Paramount+', buttonText: 'Acessar', buttonUrl: 'https://seu-link.com/paramount' }
+    ]
+};
+
+if (fs.existsSync(CONFIG_FILE)) {
+    try { promoConfig = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch (e) {}
+}
+function saveConfig() { try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(promoConfig, null, 2)); } catch (e) {} }
+
+const bot = new Telegraf(TELEGRAM_BOT_TOKEN);
 let sock = null;
 let isConnected = false;
-let pairingCodeRequested = false; // Evita múltiplos pedidos de código
+let pairingCodeRequested = false;
+let connectionLock = false; // Evita múltiplas conexões simultâneas
+const userState = {};
 
-// 5. FUNÇÃO PARA CONECTAR AO WHATSAPP (COM CORREÇÕES)
 async function connectToWhatsApp() {
+    if (connectionLock || isConnected) return; // Evita duplicidade
+    connectionLock = true;
     pairingCodeRequested = false;
 
-    // Dica: Em produção no Render, use um disco persistente (ex: /var/data)
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
     const { version } = await fetchLatestBaileysVersion();
 
@@ -38,10 +59,8 @@ async function connectToWhatsApp() {
         version,
         auth: state,
         logger: pino({ level: 'silent' }),
-        // Correção crítica: macOS evita bloqueios (erro 405) do WhatsApp
         browser: Browsers.macOS('Chrome'),
-        // OBRIGATÓRIO: autoConnect: false para controlar o momento exato do pareamento
-        autoConnect: false,
+        autoConnect: false
     });
 
     sock.ev.on('creds.update', saveCreds);
@@ -49,168 +68,188 @@ async function connectToWhatsApp() {
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update;
 
-        // 1. O código SÓ deve ser pedido aqui: quando o primeiro QR é gerado (socket pronto)
         if (qr && !pairingCodeRequested && !sock.authState.creds.registered) {
             pairingCodeRequested = true;
             try {
-                if (!WHATSAPP_NUMBER) {
-                    console.error('WHATSAPP_NUMBER não configurado.');
-                    return;
-                }
-
-                // A API do Baileys já aguarda a resposta do WhatsApp e rejeita se houver erro
                 const code = await sock.requestPairingCode(WHATSAPP_NUMBER);
-                console.log(`Código de Pareamento: ${code}`);
-
-                // Envia o código para o seu painel no Telegram
                 if (ADMIN_CHAT_ID) {
-                    await bot.telegram.sendMessage(
-                        ADMIN_CHAT_ID,
-                        `🔑 *Código de Pareamento:* \`${code}\`\n\nDigite no WhatsApp do celular em: Aparelhos Conectados > Conectar com número de telefone.`,
-                        { parse_mode: 'Markdown' }
-                    );
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, `🔑 *Código:* \`${code}\``, { parse_mode: 'Markdown' });
                 }
             } catch (error) {
-                console.error('Erro ao solicitar código de pareamento:', error);
-                pairingCodeRequested = false; // Permite tentar novamente no próximo QR
-                if (ADMIN_CHAT_ID) {
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Falha ao gerar código: ${error.message}`);
-                }
+                pairingCodeRequested = false;
+                if (ADMIN_CHAT_ID) await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro no pareamento: ${error.message}`);
             }
         }
 
         if (connection === 'open') {
-            console.log('✅ WhatsApp conectado!');
             isConnected = true;
+            connectionLock = false;
             pairingCodeRequested = false;
             if (ADMIN_CHAT_ID) await bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ WhatsApp conectado com sucesso!');
         }
 
         if (connection === 'close') {
             isConnected = false;
+            connectionLock = false;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-
-            console.log(`Conexão fechada. Código: ${statusCode}. Reconectando: ${shouldReconnect}`);
-
-            if (shouldReconnect) {
-                // Se fechar com 515 (restartRequired após digitar o código), reconecta normalmente
+            // Código 515 é normal após pareamento. Só reconecta se não for logout.
+            if (statusCode !== DisconnectReason.loggedOut) {
                 setTimeout(() => connectToWhatsApp(), 5000);
-            } else {
-                if (ADMIN_CHAT_ID) await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão desconectada. Apague a pasta auth_info_baileys e pareie novamente.');
+            } else if (ADMIN_CHAT_ID) {
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão desconectada. Apague auth_info_baileys e pareie novamente.');
             }
         }
     });
 
-    // Inicia a conexão após registrar todos os listeners
     sock.connect();
 }
 
-// 6. FUNÇÃO PARA ENVIAR CARROSSEL (FORMATO ATUALIZADO PARA BAILEYS 7.x)
-async function sendCarousel(jid, cards) {
-    if (!isConnected || !sock) {
-        throw new Error('WhatsApp não está conectado.');
-    }
+// Baixa a imagem como Buffer para evitar o erro "fetch failed"
+async function downloadImageAsBuffer(url) {
+    const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 30000 });
+    return Buffer.from(response.data, 'binary');
+}
 
-    const message = {
-        interactive: {
-            body: 'Confira as promoções de streaming!',
-            carousel: {
-                cards: cards.map(card => ({
-                    header: {
-                        image: { url: card.imageUrl }
-                    },
-                    body: card.text,
-                    footer: card.footer || '',
-                    buttons: [
-                        {
-                            type: 'cta_url',
-                            text: card.buttonText,
-                            url: card.buttonUrl
-                        }
-                    ]
-                }))
-            }
+// Envio garantido: baixa as imagens e envia cada card com botão
+async function sendCardsWithButtons(jid, config) {
+    if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
+    await sock.sendMessage(jid, { text: `*${config.title}*\n${config.footer}` });
+
+    for (const card of config.cards) {
+        try {
+            const imageBuffer = await downloadImageAsBuffer(card.imageUrl);
+            await sock.sendMessage(jid, {
+                image: imageBuffer,
+                caption: `*${card.text}*`,
+                interactiveButtons: [{
+                    name: 'cta_url',
+                    buttonParamsJson: JSON.stringify({ display_text: card.buttonText, url: card.buttonUrl })
+                }]
+            });
+        } catch (e) {
+            // Fallback: envia texto com o link caso a imagem falhe
+            await sock.sendMessage(jid, {
+                text: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
+            });
         }
-    };
-
-    try {
-        await sock.sendMessage(jid, message);
-        console.log(`Carrossel enviado para ${jid}`);
-    } catch (error) {
-        console.error('Erro ao enviar carrossel:', error);
-        throw error;
+        await new Promise(r => setTimeout(r, 800));
     }
 }
 
-// 7. COMANDOS DO TELEGRAM (PAINEL ADMIN)
+function parseNumbers(text) {
+    return text.split(/[\s,;\n]+/).map(n => n.replace(/\D/g, '')).filter(n => n.length >= 10).map(n => `${n}@s.whatsapp.net`);
+}
 
+// ---- COMANDOS TELEGRAM ----
 bot.start(async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) {
-        return ctx.reply('Acesso negado.');
-    }
-    await ctx.reply('🤖 *Painel Administrativo do WhatsApp*\n\nUse /pair para conectar seu número.\nUse /testcarousel para enviar o carrossel de teste.', { parse_mode: 'Markdown' });
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
+    await ctx.reply(`🤖 *Painel WhatsApp Promo*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\nComandos: /pair, /status, /cards, /testbotoes, /broadcast, /schedule`, { parse_mode: 'Markdown' });
 });
 
 bot.command('pair', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-
-    if (isConnected) {
-        return ctx.reply('✅ O WhatsApp já está conectado.');
-    }
-    if (pairingCodeRequested) {
-        return ctx.reply('🔄 O código de pareamento já foi solicitado. Verifique a mensagem anterior.');
-    }
-    await ctx.reply('🔄 Iniciando processo de conexão... O código de pareamento será enviado em breve.');
+    if (isConnected) return ctx.reply('✅ Já conectado.');
+    await ctx.reply('🔄 Iniciando pareamento...');
     connectToWhatsApp();
 });
 
-bot.command('testcarousel', async (ctx) => {
+bot.command('status', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    if (!isConnected) {
-        return ctx.reply('❌ WhatsApp não está conectado. Use /pair primeiro.');
-    }
+    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nNúmero: ${WHATSAPP_NUMBER}`);
+});
 
-    const cards = [
-        { imageUrl: 'https://exemplo.com/netflix.jpg', text: 'Netflix Grátis', buttonText: 'Assinar', buttonUrl: 'https://seu-link-de-afiliado.com/netflix' },
-        { imageUrl: 'https://exemplo.com/spotify.jpg', text: 'Spotify Premium', buttonText: 'Ouvir Agora', buttonUrl: 'https://seu-link-de-afiliado.com/spotify' },
-        { imageUrl: 'https://exemplo.com/disney.jpg', text: 'Disney+', buttonText: 'Ver Promoção', buttonUrl: 'https://seu-link-de-afiliado.com/disney' },
-        { imageUrl: 'https://exemplo.com/hbo.jpg', text: 'HBO Max', buttonText: 'Aproveitar', buttonUrl: 'https://seu-link-de-afiliado.com/hbo' },
-        { imageUrl: 'https://exemplo.com/prime.jpg', text: 'Prime Video', buttonText: 'Conhecer', buttonUrl: 'https://seu-link-de-afiliado.com/prime' },
-        { imageUrl: 'https://exemplo.com/apple.jpg', text: 'Apple TV+', buttonText: 'Saiba Mais', buttonUrl: 'https://seu-link-de-afiliado.com/appletv' },
-        { imageUrl: 'https://exemplo.com/paramount.jpg', text: 'Paramount+', buttonText: 'Acessar', buttonUrl: 'https://seu-link-de-afiliado.com/paramount' }
-    ];
+bot.command('cards', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    let txt = `📋 *Cards (${promoConfig.cards.length})*\n\n`;
+    promoConfig.cards.forEach((c, i) => { txt += `${i + 1}. *${c.text}* -> ${c.buttonText}\n${c.buttonUrl}\n\n`; });
+    txt += `Para editar: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg`;
+    await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
+});
 
+bot.command('card', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const parts = ctx.message.text.replace(/^\/card\s*/i, '').split('|').map(s => s.trim());
+    if (parts.length < 5) return ctx.reply('Formato: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg');
+    const idx = parseInt(parts[0], 10) - 1;
+    if (isNaN(idx) || idx < 0 || idx >= promoConfig.cards.length) return ctx.reply('Índice inválido.');
+    promoConfig.cards[idx] = { text: parts[1], buttonText: parts[2], buttonUrl: parts[3], imageUrl: parts[4] };
+    saveConfig();
+    await ctx.reply(`✅ Card ${idx + 1} atualizado!`);
+});
+
+bot.command('testbotoes', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    if (!TEST_NUMBER) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
     try {
-        const recipientJid = `${TEST_NUMBER}@s.whatsapp.net`;
-        await sendCarousel(recipientJid, cards);
-        await ctx.reply('✅ Carrossel de teste enviado com sucesso!');
-    } catch (error) {
-        await ctx.reply(`❌ Erro ao enviar carrossel: ${error.message}`);
+        await sendCardsWithButtons(`${TEST_NUMBER}@s.whatsapp.net`, promoConfig);
+        await ctx.reply('✅ Cards com botões enviados!');
+    } catch (e) { await ctx.reply(`❌ Erro: ${e.message}`); }
+});
+
+bot.command('broadcast', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    userState[ctx.from.id] = { action: 'broadcast' };
+    await ctx.reply('📤 Envie os números separados por vírgula:');
+});
+
+bot.command('schedule', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    userState[ctx.from.id] = { action: 'schedule_time' };
+    await ctx.reply('⏰ Envie: HH:MM | 5511999999999, 5511888888888');
+});
+
+bot.command('cancel', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    delete userState[ctx.from.id];
+    await ctx.reply('Cancelado.');
+});
+
+bot.on('text', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const state = userState[ctx.from.id];
+    if (!state) return;
+
+    if (state.action === 'broadcast') {
+        delete userState[ctx.from.id];
+        const jids = parseNumbers(ctx.message.text);
+        if (!jids.length) return ctx.reply('Nenhum número válido.');
+        await ctx.reply(`🚀 Disparando para ${jids.length} números...`);
+        let ok = 0, fail = 0;
+        for (const jid of jids) {
+            try { await sendCardsWithButtons(jid, promoConfig); ok++; await new Promise(r => setTimeout(r, 1500)); }
+            catch (e) { fail++; }
+        }
+        await ctx.reply(`✅ Finalizado: ${ok} enviados, ${fail} falhas.`);
+    }
+
+    if (state.action === 'schedule_time') {
+        delete userState[ctx.from.id];
+        const parts = ctx.message.text.split('|').map(s => s.trim());
+        if (parts.length < 2) return ctx.reply('Formato inválido.');
+        const time = parts[0];
+        const jids = parseNumbers(parts[1]);
+        if (!/^\d{2}:\d{2}$/.test(time) || !jids.length) return ctx.reply('Horário ou números inválidos.');
+        const [hour, minute] = time.split(':').map(Number);
+        cron.schedule(`${minute} ${hour} * * *`, async () => {
+            for (const jid of jids) {
+                try { await sendCardsWithButtons(jid, promoConfig); await new Promise(r => setTimeout(r, 1500)); } catch (e) {}
+            }
+            if (ADMIN_CHAT_ID) bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ Broadcast agendado executado.');
+        }, { timezone: 'America/Sao_Paulo' });
+        await ctx.reply(`⏰ Agendado para ${time} para ${jids.length} números.`);
     }
 });
 
-// 8. SERVIDOR EXPRESS PARA O RENDER
 const app = express();
-app.get('/', (req, res) => {
-    res.send(`WhatsApp Bot está rodando. Conectado: ${isConnected}`);
-});
-app.get('/health', (req, res) => {
-    res.status(200).send('OK');
-});
-app.listen(PORT, () => {
-    console.log(`Servidor Express rodando na porta ${PORT}`);
-});
+app.get('/', (req, res) => res.send(`Bot rodando. Conectado: ${isConnected}`));
+app.get('/health', (req, res) => res.status(200).send('OK'));
+app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
 
-// 9. INICIALIZAÇÃO
-console.log('🚀 Iniciando o bot...');
-bot.launch().then(() => {
-    console.log('Bot do Telegram iniciado.');
-});
-
-// Inicia a conexão com o WhatsApp automaticamente na inicialização
+bot.launch().then(() => console.log('Bot Telegram iniciado.'));
 connectToWhatsApp();
 
-// Habilita o encerramento gracioso
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
