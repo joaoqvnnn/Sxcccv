@@ -5,6 +5,7 @@ services:
     plan: free
     buildCommand: npm install
     startCommand: node index.js
+    rootDir: .
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
