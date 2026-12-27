@@ -1,7 +1,7 @@
 {
-  "name": "whatsapp-promo-bot",
-  "version": "1.0.0",
-  "description": "Bot de promoções com carrossel interativo via WhatsApp e painel no Telegram",
+  "name": "whatsapp-sales-bot",
+  "version": "2.0.0",
+  "description": "Bot de vendas com menu interativo via WhatsApp e painel no Telegram",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
