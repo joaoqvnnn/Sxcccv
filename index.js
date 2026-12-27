@@ -28,7 +28,7 @@ const CONFIG_FILE = 'promo_config.json';
 
 // Controle de rate-limit para pairing
 let lastPairingAttempt = 0;
-const PAIRING_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutos entre tentativas
+const PAIRING_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutos entre tentativas
 
 let promoConfig = {
     title: '🔥 Streamings Grátis / Promoções',
@@ -80,7 +80,6 @@ async function startPairing(phoneNumber) {
     await connectToWhatsApp(pendingPairNumber);
 }
 
-// Extrai ID do botão clicado
 function extractButtonId(msg) {
     let m = msg.message;
     if (!m) return null;
@@ -156,6 +155,7 @@ async function connectToWhatsApp(phoneNumber = null) {
             if (myGen !== connGeneration) return;
             const { connection, lastDisconnect, qr } = update;
 
+            // Só pede o código no PRIMEIRO QR e se ainda não foi pedido
             if (qr && !pairingCodeRequested && !sock.authState.creds.registered && pendingPairNumber) {
                 pairingCodeRequested = true;
                 try {
@@ -164,7 +164,7 @@ async function connectToWhatsApp(phoneNumber = null) {
                 } catch (error) {
                     pairingCodeRequested = false;
                     if (error.message?.includes('rate-overlimit')) {
-                        await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Limite do WhatsApp atingido (rate-overlimit). Aguarde 15 minutos e tente novamente.`);
+                        await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Limite do WhatsApp atingido. Aguarde 15 minutos e use /pair novamente.`);
                     } else {
                         await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro ao gerar código: ${error.message}`);
                     }
@@ -196,7 +196,7 @@ async function connectToWhatsApp(phoneNumber = null) {
     }
 }
 
-// ---- CARROSSEL NATIVO COM NÓ <biz> ----
+// ---- CARROSSEL NATIVO COM NÓ <biz> E messageVersion ----
 async function sendNativeCarousel(jid, config) {
     if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
     if (!config.cards || config.cards.length < 2) throw new Error('Configure pelo menos 2 cards.');
@@ -219,7 +219,8 @@ async function sendNativeCarousel(jid, config) {
                 buttons: [{
                     name: 'quick_reply',
                     buttonParamsJson: JSON.stringify({ id: `card_${cardsProto.length}`, display_text: card.buttonText })
-                }]
+                }],
+                messageParamsJson: ''
             }
         });
         await new Promise(r => setTimeout(r, 300));
@@ -241,7 +242,7 @@ async function sendNativeCarousel(jid, config) {
         }
     }, { userJid: sock.user.id });
 
-    // NÓ <biz> OBRIGATÓRIO PARA O CARROSSEL SER RENDERIZADO
+    // NÓ <biz> CORRETO: inclui o atributo v="1" e messageVersion
     const bizNode = {
         tag: 'biz',
         attrs: {},
@@ -251,6 +252,9 @@ async function sendNativeCarousel(jid, config) {
             content: [{ tag: 'native_flow', attrs: { name: 'mixed' } }]
         }]
     };
+
+    // Adiciona messageVersion: 1 no payload (obrigatório para WhatsApp Web)
+    msg.message.viewOnceMessage.message.interactiveMessage.messageVersion = 1;
 
     await sock.relayMessage(jid, msg.message, {
         messageId: msg.key.id,
