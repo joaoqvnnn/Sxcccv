@@ -1,245 +1,468 @@
+const baileys = require('@whiskeysockets/baileys');
 const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
     Browsers,
     fetchLatestBaileysVersion,
-    Carousel // <-- Builder de carrossel do baileys-neo
-} = require('baileys-neo');
+    proto,
+    generateWAMessageFromContent,
+    generateWAMessageContent
+} = baileys;
+
 const { Telegraf } = require('telegraf');
 const pino = require('pino');
 const express = require('express');
 const cron = require('node-cron');
 const fs = require('fs');
+const path = require('path');
 const axios = require('axios');
 
 // ---- CONFIGURAÇÕES ----
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
+const TEST_NUMBER = (process.env.TEST_NUMBER || '').replace(/\D/g, '');
 const PORT = process.env.PORT || 3000;
+const AUTH_DIR = process.env.AUTH_DIR || 'auth_info_baileys';
 const CONFIG_FILE = 'promo_config.json';
 
 let promoConfig = {
     title: '🔥 Streamings Grátis / Promoções',
     footer: 'Deslize para o lado 👉',
     cards: [
-        { imageUrl: 'https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=800', text: 'Netflix Grátis', buttonText: 'Assinar Agora', buttonUrl: 'https://seu-link.com/netflix' },
-        { imageUrl: 'https://images.unsplash.com/photo-1614680376593-902f74cf0d41?w=800', text: 'Spotify Premium', buttonText: 'Ouvir Agora', buttonUrl: 'https://seu-link.com/spotify' },
-        { imageUrl: 'https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=800', text: 'Disney+', buttonText: 'Ver Promoção', buttonUrl: 'https://seu-link.com/disney' },
-        { imageUrl: 'https://images.unsplash.com/photo-1593784991095-a205069470b6?w=800', text: 'HBO Max', buttonText: 'Aproveitar', buttonUrl: 'https://seu-link.com/hbo' },
-        { imageUrl: 'https://images.unsplash.com/photo-1574375927938-d5a98e8ffe85?w=800', text: 'Prime Video', buttonText: 'Conhecer', buttonUrl: 'https://seu-link.com/prime' },
-        { imageUrl: 'https://images.unsplash.com/photo-1611162616475-46b635cb6868?w=800', text: 'Apple TV+', buttonText: 'Saiba Mais', buttonUrl: 'https://seu-link.com/appletv' },
-        { imageUrl: 'https://images.unsplash.com/photo-1611162618071-b39a2ec055fb?w=800', text: 'Paramount+', buttonText: 'Acessar', buttonUrl: 'https://seu-link.com/paramount' }
+        { imageUrl: 'https://picsum.photos/800/400?1', text: 'Google Play', buttonText: 'Clica Aqui', buttonUrl: 'https://play.google.com' },
+        { imageUrl: 'https://picsum.photos/800/400?2', text: 'Netflix Grátis', buttonText: 'Assinar Agora', buttonUrl: 'https://netflix.com' },
+        { imageUrl: 'https://picsum.photos/800/400?3', text: 'Spotify Premium', buttonText: 'Ouvir Agora', buttonUrl: 'https://spotify.com' },
+        { imageUrl: 'https://picsum.photos/800/400?4', text: 'Disney+', buttonText: 'Ver Promoção', buttonUrl: 'https://disneyplus.com' },
+        { imageUrl: 'https://picsum.photos/800/400?5', text: 'HBO Max', buttonText: 'Aproveitar', buttonUrl: 'https://hbomax.com' },
+        { imageUrl: 'https://picsum.photos/800/400?6', text: 'Prime Video', buttonText: 'Conhecer', buttonUrl: 'https://primevideo.com' },
+        { imageUrl: 'https://picsum.photos/800/400?7', text: 'Paramount+', buttonText: 'Acessar', buttonUrl: 'https://paramountplus.com' }
     ]
 };
 
 if (fs.existsSync(CONFIG_FILE)) {
-    try { promoConfig = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch (e) {}
+    try {
+        promoConfig = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    } catch (e) {}
 }
-function saveConfig() { try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(promoConfig, null, 2)); } catch (e) {} }
 
+function saveConfig() {
+    try {
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(promoConfig, null, 2));
+    } catch (e) {}
+}
+
+// ---- ESTADO ----
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN);
 let sock = null;
 let isConnected = false;
-let connectionLock = false;
+let connGeneration = 0;
+let pendingPairNumber = null;
 let pairingCodeRequested = false;
+let reconnectTimer = null;
 const userState = {};
 
-// ---- CONEXÃO (mesma lógica, apenas trocando a lib) ----
-async function connectToWhatsApp(phoneNumber = null) {
-    if (connectionLock || isConnected) return;
-    connectionLock = true;
-    pairingCodeRequested = false;
+process.on('uncaughtException', (err) => {
+    console.error('[uncaughtException]', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+    console.error('[unhandledRejection]', reason?.message || reason);
+});
 
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
-    const { version } = await fetchLatestBaileysVersion();
-
-    sock = makeWASocket({
-        version,
-        auth: state,
-        logger: pino({ level: 'silent' }),
-        browser: Browsers.macOS('Chrome'),
-        autoConnect: false,
-        connectTimeoutMs: 60000,
-        keepAliveIntervalMs: 30000,
-        defaultQueryTimeoutMs: 60000,
-    });
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr && !pairingCodeRequested && !sock.authState.creds.registered) {
-            pairingCodeRequested = true;
-            try {
-                const numberToPair = phoneNumber || userState[ADMIN_CHAT_ID]?.phoneNumber;
-                if (!numberToPair) {
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Nenhum número configurado. Use /pair.');
-                    pairingCodeRequested = false;
-                    connectionLock = false;
-                    return;
-                }
-                const code = await sock.requestPairingCode(numberToPair.replace(/\D/g, ''));
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `🔑 *Código de Pareamento:* \`${code}\`\n\nDigite no WhatsApp: Aparelhos Conectados > Conectar com número de telefone.`, { parse_mode: 'Markdown' });
-            } catch (error) {
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro ao gerar código: ${error.message}`);
-                pairingCodeRequested = false;
-                connectionLock = false;
-            }
-        }
-
-        if (connection === 'open') {
-            isConnected = true;
-            connectionLock = false;
-            pairingCodeRequested = false;
-            await bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ WhatsApp conectado com sucesso!');
-        }
-
-        if (connection === 'close') {
-            isConnected = false;
-            connectionLock = false;
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-
-            if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
-                setTimeout(() => connectToWhatsApp(phoneNumber), 1000);
-            } else if (statusCode !== DisconnectReason.loggedOut) {
-                const delay = Math.min(5000 * Math.pow(2, 2), 60000);
-                setTimeout(() => connectToWhatsApp(phoneNumber), delay);
-            } else {
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão desconectada. Apague auth_info_baileys e pareie novamente.');
-            }
-        }
-    });
-
-    sock.connect();
+// ---- CONEXÃO WHATSAPP ----
+function clearAuthDir() {
+    try {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    } catch (e) {}
 }
 
-// ---- NOVA FUNÇÃO DE CARROSSEL (usa o builder do baileys-neo) ----
-async function sendCarousel(jid, config) {
+async function closeSocket() {
+    connGeneration++;
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    if (sock) {
+        try {
+            sock.ev.removeAllListeners();
+            sock.end(undefined);
+        } catch (e) {}
+        sock = null;
+    }
+    isConnected = false;
+    pairingCodeRequested = false;
+}
+
+async function startPairing(phoneNumber) {
+    await closeSocket();
+    clearAuthDir();
+    pendingPairNumber = phoneNumber.replace(/\D/g, '');
+    await connectToWhatsApp(pendingPairNumber);
+}
+
+async function connectToWhatsApp(phoneNumber = null) {
+    const myGen = ++connGeneration;
+
+    try {
+        if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
+        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
+        let version;
+        try {
+            const res = await fetchLatestBaileysVersion();
+            version = res.version;
+        } catch (e) {
+            version = [2, 3000, 1023223821];
+        }
+
+        if (myGen !== connGeneration) return;
+
+        sock = makeWASocket({
+            version,
+            auth: state,
+            logger: pino({ level: 'silent' }),
+            browser: Browsers.ubuntu('Chrome'),
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000,
+            defaultQueryTimeoutMs: 60000,
+            retryRequestDelayMs: 2000,
+            syncFullHistory: false,
+            markOnlineOnConnect: false
+        });
+
+        sock.ev.on('creds.update', saveCreds);
+
+        sock.ev.on('connection.update', async (update) => {
+            if (myGen !== connGeneration) return;
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr && !pairingCodeRequested && !sock.authState.creds.registered && pendingPairNumber) {
+                pairingCodeRequested = true;
+                try {
+                    const code = await sock.requestPairingCode(pendingPairNumber);
+                    await bot.telegram.sendMessage(
+                        ADMIN_CHAT_ID,
+                        `🔑 *Código de Pareamento:* \`${code}\`\n\nDigite no WhatsApp: Aparelhos Conectados > Conectar com número de telefone.`,
+                        { parse_mode: 'Markdown' }
+                    );
+                } catch (error) {
+                    pairingCodeRequested = false;
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro ao gerar código: ${error.message}`);
+                }
+            }
+
+            if (connection === 'open') {
+                isConnected = true;
+                pairingCodeRequested = false;
+                pendingPairNumber = null;
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado com sucesso!\nID: ${sock.user?.id || ''}`);
+            }
+
+            if (connection === 'close') {
+                isConnected = false;
+                const statusCode = lastDisconnect?.error?.output?.statusCode;
+
+                if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '🔄 Código aceito! Finalizando conexão...');
+                    reconnectTimer = setTimeout(() => {
+                        if (myGen === connGeneration) connectToWhatsApp(null);
+                    }, 1500);
+                } else if ([DisconnectReason.loggedOut, 401, 403].includes(statusCode)) {
+                    clearAuthDir();
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão encerrada. Use /pair para conectar novamente.');
+                } else {
+                    reconnectTimer = setTimeout(() => {
+                        if (myGen === connGeneration) connectToWhatsApp(pendingPairNumber);
+                    }, 6000);
+                }
+            }
+        });
+    } catch (err) {
+        console.error('Erro connectToWhatsApp:', err);
+        await bot.telegram.sendMessage(ADMIN_CHAT_ID, `❌ Erro na conexão: ${err.message}`);
+    }
+}
+
+// ---- DOWNLOAD E MÍDIA ----
+async function downloadImageAsBuffer(url) {
+    const response = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 30000,
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+    });
+    return Buffer.from(response.data);
+}
+
+async function prepareImageMessage(buffer) {
+    try {
+        const content = await generateWAMessageContent(
+            { image: buffer },
+            { upload: sock.waUploadToServer }
+        );
+        return content.imageMessage || null;
+    } catch (e) {
+        console.error('Erro prepareImageMessage:', e.message);
+        return null;
+    }
+}
+
+// ---- CARROSSEL NATIVO COM NÓ <biz> ----
+async function sendNativeCarousel(jid, config) {
     if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
 
-    const carousel = new Carousel(sock)
-        .setBody(config.title)
-        .setFooter(config.footer);
-
+    const cardsProto = [];
     for (const card of config.cards) {
-        carousel.addCard({
-            body: { text: card.text },
-            footer: { text: '' },
+        const buffer = await downloadImageAsBuffer(card.imageUrl);
+        const imageMessage = await prepareImageMessage(buffer);
+
+        cardsProto.push({
             header: {
                 title: card.text,
-                hasMediaAttachment: true,
-                imageMessage: { url: card.imageUrl }
+                hasMediaAttachment: !!imageMessage,
+                imageMessage
             },
+            body: { text: card.text },
+            footer: { text: '' },
             nativeFlowMessage: {
-                buttons: [
-                    {
-                        name: 'cta_url',
-                        buttonParamsJson: JSON.stringify({
-                            display_text: card.buttonText,
-                            url: card.buttonUrl
-                        })
-                    }
-                ]
+                buttons: [{
+                    name: 'cta_url',
+                    buttonParamsJson: JSON.stringify({
+                        display_text: card.buttonText,
+                        url: card.buttonUrl,
+                        merchant_url: card.buttonUrl
+                    })
+                }],
+                messageParamsJson: ''
             }
         });
     }
 
-    await carousel.send(jid);
-    console.log(`Carrossel enviado para ${jid}`);
+    const interactiveMessage = proto.Message.InteractiveMessage.create({
+        body: { text: config.title },
+        footer: { text: config.footer },
+        header: { title: config.title, hasMediaAttachment: false },
+        carouselMessage: {
+            cards: cardsProto
+        }
+    });
+
+    const msg = generateWAMessageFromContent(jid, {
+        viewOnceMessage: {
+            message: {
+                messageContextInfo: {
+                    deviceListMetadata: {},
+                    deviceListMetadataVersion: 2
+                },
+                interactiveMessage
+            }
+        }
+    }, { userJid: sock.user.id });
+
+    await sock.relayMessage(jid, msg.message, {
+        messageId: msg.key.id,
+        additionalNodes: [
+            {
+                tag: 'biz',
+                attrs: {},
+                content: [
+                    {
+                        tag: 'interactive',
+                        attrs: { type: 'native_flow', v: '1' },
+                        content: [{ tag: 'native_flow', attrs: { name: 'mixed' } }]
+                    }
+                ]
+            }
+        ]
+    });
 }
 
-// ---- FALLBACK SEQUENCIAL (caso o carrossel falhe em algum dispositivo) ----
-async function downloadImageAsBuffer(url) {
-    const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 30000 });
-    return Buffer.from(response.data, 'binary');
-}
-
+// ---- ENVIO GARANTIDO (IMAGEM + LINK/ BOTÃO) ----
 async function sendSequentialCards(jid, config) {
     if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
+
     await sock.sendMessage(jid, { text: `*${config.title}*\n${config.footer}` });
 
     for (const card of config.cards) {
         try {
             const buffer = await downloadImageAsBuffer(card.imageUrl);
-            await sock.sendMessage(jid, {
-                image: buffer,
-                caption: `*${card.text}*`,
-                interactiveButtons: [{
-                    name: 'cta_url',
-                    buttonParamsJson: JSON.stringify({ display_text: card.buttonText, url: card.buttonUrl })
-                }]
-            });
+            const imageMessage = await prepareImageMessage(buffer);
+
+            // Tenta enviar com botão nativo cta_url + nó biz
+            if (imageMessage) {
+                try {
+                    const interactiveMessage = proto.Message.InteractiveMessage.create({
+                        body: { text: `*${card.text}*` },
+                        footer: { text: config.footer || '' },
+                        header: {
+                            title: card.text,
+                            hasMediaAttachment: true,
+                            imageMessage
+                        },
+                        nativeFlowMessage: {
+                            buttons: [{
+                                name: 'cta_url',
+                                buttonParamsJson: JSON.stringify({
+                                    display_text: card.buttonText,
+                                    url: card.buttonUrl,
+                                    merchant_url: card.buttonUrl
+                                })
+                            }],
+                            messageParamsJson: ''
+                        }
+                    });
+
+                    const msg = generateWAMessageFromContent(jid, {
+                        viewOnceMessage: {
+                            message: {
+                                messageContextInfo: {
+                                    deviceListMetadata: {},
+                                    deviceListMetadataVersion: 2
+                                },
+                                interactiveMessage
+                            }
+                        }
+                    }, { userJid: sock.user.id });
+
+                    await sock.relayMessage(jid, msg.message, {
+                        messageId: msg.key.id,
+                        additionalNodes: [
+                            {
+                                tag: 'biz',
+                                attrs: {},
+                                content: [
+                                    {
+                                        tag: 'interactive',
+                                        attrs: { type: 'native_flow', v: '1' },
+                                        content: [{ tag: 'native_flow', attrs: { name: 'mixed' } }]
+                                    }
+                                ]
+                            }
+                        ]
+                    });
+                } catch (btnErr) {
+                    // Fallback para imagem normal + link no texto
+                    await sock.sendMessage(jid, {
+                        image: buffer,
+                        caption: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
+                    });
+                }
+            } else {
+                await sock.sendMessage(jid, {
+                    image: buffer,
+                    caption: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
+                });
+            }
         } catch (e) {
-            await sock.sendMessage(jid, { text: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}` });
+            // Fallback final: só texto com link
+            await sock.sendMessage(jid, {
+                text: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
+            });
         }
         await new Promise(r => setTimeout(r, 1000));
     }
 }
 
 function parseNumbers(text) {
-    return text.split(/[\s,;\n]+/).map(n => n.replace(/\D/g, '')).filter(n => n.length >= 10).map(n => `${n}@s.whatsapp.net`);
+    return text
+        .split(/[\s,;\n]+/)
+        .map(n => n.replace(/\D/g, ''))
+        .filter(n => n.length >= 10)
+        .map(n => `${n}@s.whatsapp.net`);
 }
 
-// ---- COMANDOS DO TELEGRAM ----
+// ---- TELEGRAM ----
 bot.start(async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
-    await ctx.reply(`🤖 *Painel WhatsApp Promo*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\nComandos:\n/pair - Iniciar pareamento\n/status - Ver status\n/cards - Gerenciar cards\n/testcarousel - Enviar carrossel nativo\n/testbotoes - Enviar cards sequenciais (fallback)\n/broadcast - Disparar para lista\n/schedule - Agendar envio`, { parse_mode: 'Markdown' });
+    await ctx.reply(
+        `🤖 *Painel WhatsApp Promo*\n\n` +
+        `Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
+        `Comandos:\n/pair - Conectar número\n/desconectar - Limpar sessão\n/status - Ver status\n/cards - Ver cards\n/card - Editar card\n/testcarousel - Carrossel nativo\n/testbotoes - Cards com botão/fallback\n/broadcast - Disparar\n/schedule - Agendar`,
+        { parse_mode: 'Markdown' }
+    );
 });
 
 bot.command('pair', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (isConnected) return ctx.reply('✅ Já conectado.');
     userState[ctx.from.id] = { action: 'awaiting_phone' };
-    await ctx.reply('📱 Envie o número do WhatsApp (com DDI, apenas números):\nExemplo: `573180771569`', { parse_mode: 'Markdown' });
+    await ctx.reply('📱 Envie o número com DDI, apenas dígitos:\nExemplo: `573180771569`', { parse_mode: 'Markdown' });
+});
+
+bot.command('desconectar', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    await closeSocket();
+    clearAuthDir();
+    pendingPairNumber = null;
+    await ctx.reply('🧹 Sessão limpa e desconectada.');
 });
 
 bot.command('status', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}`);
+    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nPareamento: ${pendingPairNumber || 'nenhum'}`);
 });
 
 bot.command('cards', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     let txt = `📋 *Cards (${promoConfig.cards.length})*\n\n`;
-    promoConfig.cards.forEach((c, i) => { txt += `${i + 1}. *${c.text}* -> ${c.buttonText}\n${c.buttonUrl}\n\n`; });
-    txt += `Para editar: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg`;
+    promoConfig.cards.forEach((c, i) => {
+        txt += `${i + 1}. *${c.text}*\nBotão: ${c.buttonText} -> ${c.buttonUrl}\nImg: ${c.imageUrl}\n\n`;
+    });
+    txt += `Formatos aceitos:\n/card 1 | Google Play | Clica Aqui | https://link | https://imagem.jpg\n/card 1 | Google Play | https://link`;
     await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
 });
 
 bot.command('card', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const parts = ctx.message.text.replace(/^\/card\s*/i, '').split('|').map(s => s.trim());
-    if (parts.length < 5) return ctx.reply('Formato: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg');
+    const raw = ctx.message.text.replace(/^\/card\s*/i, '');
+    const parts = raw.split('|').map(s => s.trim());
+    if (parts.length < 3) {
+        return ctx.reply('Formato: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg\nOu: /card 1 | Título | https://link');
+    }
     const idx = parseInt(parts[0], 10) - 1;
-    if (isNaN(idx) || idx < 0 || idx >= promoConfig.cards.length) return ctx.reply('Índice inválido.');
-    promoConfig.cards[idx] = { text: parts[1], buttonText: parts[2], buttonUrl: parts[3], imageUrl: parts[4] };
+    if (isNaN(idx) || idx < 0 || idx >= promoConfig.cards.length) {
+        return ctx.reply(`Índice inválido. Use 1 a ${promoConfig.cards.length}.`);
+    }
+
+    const old = promoConfig.cards[idx];
+    let text, buttonText, buttonUrl, imageUrl;
+
+    if (parts.length >= 5) {
+        [ , text, buttonText, buttonUrl, imageUrl ] = parts;
+    } else if (parts.length === 4) {
+        [ , text, buttonText, buttonUrl ] = parts;
+        imageUrl = old.imageUrl;
+    } else {
+        [ , text, buttonUrl ] = parts;
+        buttonText = 'Clique Aqui';
+        imageUrl = old.imageUrl;
+    }
+
+    promoConfig.cards[idx] = { text, buttonText, buttonUrl, imageUrl };
     saveConfig();
-    await ctx.reply(`✅ Card ${idx + 1} atualizado!`);
+    await ctx.reply(`✅ Card ${idx + 1} atualizado!\n*${text}* -> ${buttonText}: ${buttonUrl}`, { parse_mode: 'Markdown' });
 });
 
 bot.command('testcarousel', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
-    const testNumber = (process.env.TEST_NUMBER || '').replace(/\D/g, '');
-    if (!testNumber) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    const target = TEST_NUMBER || pendingPairNumber || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
+    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
     try {
-        await sendCarousel(`${testNumber}@s.whatsapp.net`, promoConfig);
-        await ctx.reply('✅ Carrossel nativo enviado! Verifique no WhatsApp.');
+        await sendNativeCarousel(`${target}@s.whatsapp.net`, promoConfig);
+        await ctx.reply('✅ Carrossel nativo enviado!');
     } catch (e) {
-        await ctx.reply(`❌ Falha no carrossel: ${e.message}\n\nUse /testbotoes como alternativa.`);
+        await ctx.reply(`❌ Falha no carrossel: ${e.message}\nUse /testbotoes.`);
     }
 });
 
 bot.command('testbotoes', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
-    const testNumber = (process.env.TEST_NUMBER || '').replace(/\D/g, '');
-    if (!testNumber) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    const target = TEST_NUMBER || pendingPairNumber || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
+    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
     try {
-        await sendSequentialCards(`${testNumber}@s.whatsapp.net`, promoConfig);
-        await ctx.reply('✅ Cards sequenciais com botões enviados!');
+        await sendSequentialCards(`${target}@s.whatsapp.net`, promoConfig);
+        await ctx.reply('✅ Cards sequenciais enviados!');
     } catch (e) {
         await ctx.reply(`❌ Erro: ${e.message}`);
     }
@@ -274,8 +497,8 @@ bot.on('text', async (ctx) => {
         delete userState[ctx.from.id];
         const phone = ctx.message.text.replace(/\D/g, '');
         if (phone.length < 10) return ctx.reply('❌ Número inválido. Envie com DDI.');
-        await ctx.reply('🔄 Iniciando conexão e gerando código...');
-        connectToWhatsApp(phone);
+        await ctx.reply('🔄 Limpando sessão e iniciando pareamento...');
+        await startPairing(phone);
     }
 
     if (state.action === 'broadcast') {
@@ -285,8 +508,13 @@ bot.on('text', async (ctx) => {
         await ctx.reply(`🚀 Disparando para ${jids.length} números...`);
         let ok = 0, fail = 0;
         for (const jid of jids) {
-            try { await sendCarousel(jid, promoConfig); ok++; await new Promise(r => setTimeout(r, 1500)); }
-            catch (e) { fail++; }
+            try {
+                await sendNativeCarousel(jid, promoConfig).catch(() => sendSequentialCards(jid, promoConfig));
+                ok++;
+                await new Promise(r => setTimeout(r, 1500));
+            } catch (e) {
+                fail++;
+            }
         }
         await ctx.reply(`✅ Finalizado: ${ok} enviados, ${fail} falhas.`);
     }
@@ -301,7 +529,10 @@ bot.on('text', async (ctx) => {
         const [hour, minute] = time.split(':').map(Number);
         cron.schedule(`${minute} ${hour} * * *`, async () => {
             for (const jid of jids) {
-                try { await sendCarousel(jid, promoConfig); await new Promise(r => setTimeout(r, 1500)); } catch (e) {}
+                try {
+                    await sendNativeCarousel(jid, promoConfig).catch(() => sendSequentialCards(jid, promoConfig));
+                    await new Promise(r => setTimeout(r, 1500));
+                } catch (e) {}
             }
             if (ADMIN_CHAT_ID) bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ Broadcast agendado executado.');
         }, { timezone: 'America/Sao_Paulo' });
@@ -309,7 +540,7 @@ bot.on('text', async (ctx) => {
     }
 });
 
-// ---- SERVIDOR EXPRESS ----
+// ---- EXPRESS ----
 const app = express();
 app.get('/', (req, res) => res.send(`Bot rodando. Conectado: ${isConnected}`));
 app.get('/health', (req, res) => res.status(200).send('OK'));
@@ -317,6 +548,18 @@ app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
 
 // ---- INICIALIZAÇÃO ----
 bot.launch().then(() => console.log('Bot Telegram iniciado.'));
+
+(async () => {
+    try {
+        if (fs.existsSync(AUTH_DIR)) {
+            const credsFile = path.join(AUTH_DIR, 'creds.json');
+            if (fs.existsSync(credsFile)) {
+                const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+                if (creds.registered) await connectToWhatsApp(null);
+            }
+        }
+    } catch (e) {}
+})();
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
