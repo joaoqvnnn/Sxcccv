@@ -7,7 +7,7 @@ const {
     fetchLatestBaileysVersion,
     proto,
     generateWAMessageFromContent,
-    generateWAMessageContent
+    prepareWAMessageMedia
 } = baileys;
 
 const { Telegraf } = require('telegraf');
@@ -52,7 +52,7 @@ function saveConfig() {
     } catch (e) {}
 }
 
-// ---- ESTADO ----
+// ---- ESTADO GLOBAL ----
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN);
 let sock = null;
 let isConnected = false;
@@ -183,58 +183,73 @@ async function connectToWhatsApp(phoneNumber = null) {
     }
 }
 
-// ---- DOWNLOAD E MÍDIA ----
+// ---- DOWNLOAD E UPLOAD DE IMAGEM ----
 async function downloadImageAsBuffer(url) {
     const response = await axios.get(url, {
         responseType: 'arraybuffer',
         timeout: 30000,
-        headers: { 'User-Agent': 'Mozilla/5.0' }
+        maxRedirects: 5,
+        headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 12)' }
     });
     return Buffer.from(response.data);
 }
 
-async function prepareImageMessage(buffer) {
-    try {
-        const content = await generateWAMessageContent(
-            { image: buffer },
-            { upload: sock.waUploadToServer }
-        );
-        return content.imageMessage || null;
-    } catch (e) {
-        console.error('Erro prepareImageMessage:', e.message);
-        return null;
-    }
+async function uploadImageToWA(buffer) {
+    const media = await prepareWAMessageMedia(
+        { image: buffer },
+        { upload: sock.waUploadToServer }
+    );
+    return media.imageMessage;
 }
 
-// ---- CARROSSEL NATIVO COM NÓ <biz> ----
+function getBizNode() {
+    return {
+        tag: 'biz',
+        attrs: {},
+        content: [
+            {
+                tag: 'interactive',
+                attrs: { type: 'native_flow', v: '1' },
+                content: [
+                    { tag: 'native_flow', attrs: { name: 'mixed', v: '9' } }
+                ]
+            }
+        ]
+    };
+}
+
+// ---- 1. CARROSSEL NATIVO (DESLIZÁVEL COM IMAGEM + BOTÃO) ----
 async function sendNativeCarousel(jid, config) {
     if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
 
     const cardsProto = [];
     for (const card of config.cards) {
         const buffer = await downloadImageAsBuffer(card.imageUrl);
-        const imageMessage = await prepareImageMessage(buffer);
+        const imageMessage = await uploadImageToWA(buffer);
 
         cardsProto.push({
             header: {
                 title: card.text,
-                hasMediaAttachment: !!imageMessage,
+                hasMediaAttachment: true,
                 imageMessage
             },
             body: { text: card.text },
-            footer: { text: '' },
+            footer: { text: 'Promoção exclusiva' },
             nativeFlowMessage: {
-                buttons: [{
-                    name: 'cta_url',
-                    buttonParamsJson: JSON.stringify({
-                        display_text: card.buttonText,
-                        url: card.buttonUrl,
-                        merchant_url: card.buttonUrl
-                    })
-                }],
+                buttons: [
+                    {
+                        name: 'cta_url',
+                        buttonParamsJson: JSON.stringify({
+                            display_text: card.buttonText,
+                            url: card.buttonUrl,
+                            merchant_url: card.buttonUrl
+                        })
+                    }
+                ],
                 messageParamsJson: ''
             }
         });
+        await new Promise(r => setTimeout(r, 300));
     }
 
     const interactiveMessage = proto.Message.InteractiveMessage.create({
@@ -260,104 +275,76 @@ async function sendNativeCarousel(jid, config) {
 
     await sock.relayMessage(jid, msg.message, {
         messageId: msg.key.id,
-        additionalNodes: [
-            {
-                tag: 'biz',
-                attrs: {},
-                content: [
-                    {
-                        tag: 'interactive',
-                        attrs: { type: 'native_flow', v: '1' },
-                        content: [{ tag: 'native_flow', attrs: { name: 'mixed' } }]
-                    }
-                ]
-            }
-        ]
+        additionalNodes: [getBizNode()]
     });
 }
 
-// ---- ENVIO GARANTIDO (IMAGEM + LINK/ BOTÃO) ----
-async function sendSequentialCards(jid, config) {
+// ---- 2. CARDS INDIVIDUAIS COM IMAGEM + BOTÃO CTA_URL (VIEWONCE + BIZ) ----
+async function sendInteractiveCards(jid, config) {
     if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
 
     await sock.sendMessage(jid, { text: `*${config.title}*\n${config.footer}` });
 
     for (const card of config.cards) {
-        try {
-            const buffer = await downloadImageAsBuffer(card.imageUrl);
-            const imageMessage = await prepareImageMessage(buffer);
+        const buffer = await downloadImageAsBuffer(card.imageUrl);
+        const imageMessage = await uploadImageToWA(buffer);
 
-            // Tenta enviar com botão nativo cta_url + nó biz
-            if (imageMessage) {
-                try {
-                    const interactiveMessage = proto.Message.InteractiveMessage.create({
-                        body: { text: `*${card.text}*` },
-                        footer: { text: config.footer || '' },
-                        header: {
-                            title: card.text,
-                            hasMediaAttachment: true,
-                            imageMessage
-                        },
-                        nativeFlowMessage: {
-                            buttons: [{
-                                name: 'cta_url',
-                                buttonParamsJson: JSON.stringify({
-                                    display_text: card.buttonText,
-                                    url: card.buttonUrl,
-                                    merchant_url: card.buttonUrl
-                                })
-                            }],
-                            messageParamsJson: ''
-                        }
-                    });
-
-                    const msg = generateWAMessageFromContent(jid, {
-                        viewOnceMessage: {
-                            message: {
-                                messageContextInfo: {
-                                    deviceListMetadata: {},
-                                    deviceListMetadataVersion: 2
-                                },
-                                interactiveMessage
-                            }
-                        }
-                    }, { userJid: sock.user.id });
-
-                    await sock.relayMessage(jid, msg.message, {
-                        messageId: msg.key.id,
-                        additionalNodes: [
-                            {
-                                tag: 'biz',
-                                attrs: {},
-                                content: [
-                                    {
-                                        tag: 'interactive',
-                                        attrs: { type: 'native_flow', v: '1' },
-                                        content: [{ tag: 'native_flow', attrs: { name: 'mixed' } }]
-                                    }
-                                ]
-                            }
-                        ]
-                    });
-                } catch (btnErr) {
-                    // Fallback para imagem normal + link no texto
-                    await sock.sendMessage(jid, {
-                        image: buffer,
-                        caption: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
-                    });
-                }
-            } else {
-                await sock.sendMessage(jid, {
-                    image: buffer,
-                    caption: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
-                });
+        const interactiveMessage = proto.Message.InteractiveMessage.create({
+            body: { text: `*${card.text}*` },
+            footer: { text: config.footer || '' },
+            header: {
+                title: card.text,
+                hasMediaAttachment: true,
+                imageMessage
+            },
+            nativeFlowMessage: {
+                buttons: [
+                    {
+                        name: 'cta_url',
+                        buttonParamsJson: JSON.stringify({
+                            display_text: card.buttonText,
+                            url: card.buttonUrl,
+                            merchant_url: card.buttonUrl
+                        })
+                    }
+                ],
+                messageParamsJson: ''
             }
-        } catch (e) {
-            // Fallback final: só texto com link
-            await sock.sendMessage(jid, {
-                text: `*${card.text}*\n\n👉 ${card.buttonText}: ${card.buttonUrl}`
-            });
-        }
+        });
+
+        const msg = generateWAMessageFromContent(jid, {
+            viewOnceMessage: {
+                message: {
+                    messageContextInfo: {
+                        deviceListMetadata: {},
+                        deviceListMetadataVersion: 2
+                    },
+                    interactiveMessage
+                }
+            }
+        }, { userJid: sock.user.id });
+
+        await sock.relayMessage(jid, msg.message, {
+            messageId: msg.key.id,
+            additionalNodes: [getBizNode()]
+        });
+
+        await new Promise(r => setTimeout(r, 1200));
+    }
+}
+
+// ---- 3. FALLBACK GARANTIDO (IMAGEM + LINK CLICÁVEL NO TEXTO) ----
+async function sendLinkCards(jid, config) {
+    if (!isConnected || !sock) throw new Error('WhatsApp não conectado.');
+
+    await sock.sendMessage(jid, { text: `*${config.title}*\n${config.footer}` });
+
+    for (const card of config.cards) {
+        const buffer = await downloadImageAsBuffer(card.imageUrl);
+        await sock.sendMessage(jid, {
+            image: buffer,
+            caption: `*${card.text}*\n\n👉 *${card.buttonText}:*\n${card.buttonUrl}`
+        });
         await new Promise(r => setTimeout(r, 1000));
     }
 }
@@ -370,13 +357,13 @@ function parseNumbers(text) {
         .map(n => `${n}@s.whatsapp.net`);
 }
 
-// ---- TELEGRAM ----
+// ---- TELEGRAM COMANDOS ----
 bot.start(async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
     await ctx.reply(
         `🤖 *Painel WhatsApp Promo*\n\n` +
         `Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
-        `Comandos:\n/pair - Conectar número\n/desconectar - Limpar sessão\n/status - Ver status\n/cards - Ver cards\n/card - Editar card\n/testcarousel - Carrossel nativo\n/testbotoes - Cards com botão/fallback\n/broadcast - Disparar\n/schedule - Agendar`,
+        `Comandos:\n/pair - Conectar número\n/desconectar - Limpar sessão\n/status - Ver status\n/cards - Ver cards\n/card - Editar card\n/testcarousel - Carrossel deslizável\n/testbotoes - Cards com botão CTA\n/testlink - Imagem + link garantido\n/broadcast - Disparar\n/schedule - Agendar`,
         { parse_mode: 'Markdown' }
     );
 });
@@ -407,7 +394,7 @@ bot.command('cards', async (ctx) => {
     promoConfig.cards.forEach((c, i) => {
         txt += `${i + 1}. *${c.text}*\nBotão: ${c.buttonText} -> ${c.buttonUrl}\nImg: ${c.imageUrl}\n\n`;
     });
-    txt += `Formatos aceitos:\n/card 1 | Google Play | Clica Aqui | https://link | https://imagem.jpg\n/card 1 | Google Play | https://link`;
+    txt += `Para editar:\n/card 1 | Google Play | Clica Aqui | https://play.google.com | https://picsum.photos/800/400`;
     await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
 });
 
@@ -416,7 +403,7 @@ bot.command('card', async (ctx) => {
     const raw = ctx.message.text.replace(/^\/card\s*/i, '');
     const parts = raw.split('|').map(s => s.trim());
     if (parts.length < 3) {
-        return ctx.reply('Formato: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg\nOu: /card 1 | Título | https://link');
+        return ctx.reply('Formato: /card 1 | Título | TextoBotão | https://link | https://imagem.jpg');
     }
     const idx = parseInt(parts[0], 10) - 1;
     if (isNaN(idx) || idx < 0 || idx >= promoConfig.cards.length) {
@@ -427,19 +414,19 @@ bot.command('card', async (ctx) => {
     let text, buttonText, buttonUrl, imageUrl;
 
     if (parts.length >= 5) {
-        [ , text, buttonText, buttonUrl, imageUrl ] = parts;
+        [, text, buttonText, buttonUrl, imageUrl] = parts;
     } else if (parts.length === 4) {
-        [ , text, buttonText, buttonUrl ] = parts;
+        [, text, buttonText, buttonUrl] = parts;
         imageUrl = old.imageUrl;
     } else {
-        [ , text, buttonUrl ] = parts;
-        buttonText = 'Clique Aqui';
+        [, text, buttonUrl] = parts;
+        buttonText = 'Clica Aqui';
         imageUrl = old.imageUrl;
     }
 
     promoConfig.cards[idx] = { text, buttonText, buttonUrl, imageUrl };
     saveConfig();
-    await ctx.reply(`✅ Card ${idx + 1} atualizado!\n*${text}* -> ${buttonText}: ${buttonUrl}`, { parse_mode: 'Markdown' });
+    await ctx.reply(`✅ Card ${idx + 1} atualizado!\n*${text}* -> ${buttonText}: ${buttonUrl}\nImg: ${imageUrl}`, { parse_mode: 'Markdown' });
 });
 
 bot.command('testcarousel', async (ctx) => {
@@ -451,7 +438,7 @@ bot.command('testcarousel', async (ctx) => {
         await sendNativeCarousel(`${target}@s.whatsapp.net`, promoConfig);
         await ctx.reply('✅ Carrossel nativo enviado!');
     } catch (e) {
-        await ctx.reply(`❌ Falha no carrossel: ${e.message}\nUse /testbotoes.`);
+        await ctx.reply(`❌ Falha no carrossel: ${e.message}`);
     }
 });
 
@@ -461,8 +448,21 @@ bot.command('testbotoes', async (ctx) => {
     const target = TEST_NUMBER || pendingPairNumber || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
     if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
     try {
-        await sendSequentialCards(`${target}@s.whatsapp.net`, promoConfig);
-        await ctx.reply('✅ Cards sequenciais enviados!');
+        await sendInteractiveCards(`${target}@s.whatsapp.net`, promoConfig);
+        await ctx.reply('✅ Cards com botão CTA enviados!');
+    } catch (e) {
+        await ctx.reply(`❌ Erro: ${e.message}`);
+    }
+});
+
+bot.command('testlink', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    const target = TEST_NUMBER || pendingPairNumber || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
+    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    try {
+        await sendLinkCards(`${target}@s.whatsapp.net`, promoConfig);
+        await ctx.reply('✅ Imagens + links enviados!');
     } catch (e) {
         await ctx.reply(`❌ Erro: ${e.message}`);
     }
@@ -509,7 +509,7 @@ bot.on('text', async (ctx) => {
         let ok = 0, fail = 0;
         for (const jid of jids) {
             try {
-                await sendNativeCarousel(jid, promoConfig).catch(() => sendSequentialCards(jid, promoConfig));
+                await sendInteractiveCards(jid, promoConfig);
                 ok++;
                 await new Promise(r => setTimeout(r, 1500));
             } catch (e) {
@@ -530,7 +530,7 @@ bot.on('text', async (ctx) => {
         cron.schedule(`${minute} ${hour} * * *`, async () => {
             for (const jid of jids) {
                 try {
-                    await sendNativeCarousel(jid, promoConfig).catch(() => sendSequentialCards(jid, promoConfig));
+                    await sendInteractiveCards(jid, promoConfig);
                     await new Promise(r => setTimeout(r, 1500));
                 } catch (e) {}
             }
