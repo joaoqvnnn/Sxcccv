@@ -133,8 +133,8 @@ function intersects(a, b) {
 
 // ---- USUÁRIOS E ESTADOS ----
 const users = {};
-const pendingLocks = {};
-const verifiedUsers = {};
+const pendingLocks = {}; // idKey -> { jid, key, timestamp }
+const verifiedUsers = {}; // idKey -> { jid, verifiedAt }
 const pendingPayments = {};
 let metadataCache = {};
 let paymentPollTimer = null;
@@ -236,7 +236,7 @@ function getBizNode() {
     };
 }
 
-async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
+function buildInteractiveMessage({ title, body, footer, buttons }) {
     const nativeButtons = buttons.map(b => {
         if (b.type === 'cta_url') {
             return {
@@ -250,30 +250,43 @@ async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
         };
     });
 
-    const interactiveMessage = proto.Message.InteractiveMessage.create({
+    return proto.Message.InteractiveMessage.create({
         header: { title: title || '', hasMediaAttachment: false },
         body: { text: body },
         footer: { text: footer || '' },
         nativeFlowMessage: { buttons: nativeButtons, messageParamsJson: '' }
     });
+}
 
-    const msg = generateWAMessageFromContent(jid, {
-        viewOnceMessage: {
-            message: {
-                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
-                interactiveMessage
+async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
+    const interactiveMessage = buildInteractiveMessage({ title, body, footer, buttons });
+
+    // Tenta enviar como interactiveMessage direto (mais fácil de editar depois)
+    try {
+        const msg = generateWAMessageFromContent(jid, { interactiveMessage }, { userJid: sock.user.id });
+        if (msg.message?.interactiveMessage) msg.message.interactiveMessage.messageVersion = 1;
+        await sock.relayMessage(jid, msg.message, {
+            messageId: msg.key.id,
+            additionalNodes: [getBizNode()]
+        });
+        return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
+    } catch (e) {
+        console.warn('[SEND-INTERACTIVE] Fallback viewOnce:', e.message);
+        const msg = generateWAMessageFromContent(jid, {
+            viewOnceMessage: {
+                message: {
+                    messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                    interactiveMessage
+                }
             }
-        }
-    }, { userJid: sock.user.id });
-
-    msg.message.viewOnceMessage.message.interactiveMessage.messageVersion = 1;
-
-    await sock.relayMessage(jid, msg.message, {
-        messageId: msg.key.id,
-        additionalNodes: [getBizNode()]
-    });
-
-    return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
+        }, { userJid: sock.user.id });
+        msg.message.viewOnceMessage.message.interactiveMessage.messageVersion = 1;
+        await sock.relayMessage(jid, msg.message, {
+            messageId: msg.key.id,
+            additionalNodes: [getBizNode()]
+        });
+        return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
+    }
 }
 
 // ---- VERIFICAÇÃO DE MEMBROS ----
@@ -314,7 +327,7 @@ async function checkMembership(user, force = false) {
         if (botConfig.channelJid.endsWith('@g.us')) {
             inChannel = await isUserInGroup(botConfig.channelJid, user, force);
         } else if (botConfig.channelJid.endsWith('@newsletter')) {
-            // Não é possível verificar seguidores de @newsletter; assume true
+            // WhatsApp não expõe seguidores de @newsletter; assume true
             inChannel = true;
         } else {
             inChannel = false;
@@ -339,20 +352,77 @@ async function sendLockMessage(jid, user) {
     pendingLocks[user.idKey] = { jid, key: sent.key, timestamp: Date.now() };
     delete verifiedUsers[user.idKey];
     console.log(`[LOCK] Enviado bloqueio para ${user.idKey} (${jid})`);
+    return sent.key;
 }
 
-async function deletePreviousLock(user) {
-    const pending = pendingLocks[user.idKey];
-    if (pending?.key) {
-        try { await sock.sendMessage(pending.jid, { delete: pending.key }); }
-        catch (e) { console.warn('[LOCK] Falha ao apagar bloqueio:', e.message); }
+// EDITA a mensagem de bloqueio para o boas-vindas (NÃO apaga)
+async function editLockMessageToWelcome(jid, user, originalKey) {
+    if (!originalKey || !isConnected || !sock) return false;
+
+    const text = fixNewlines(botConfig.welcomeText)
+        .replace(/{number}/g, user.number)
+        .replace(/{balance}/g, user.balance);
+
+    const welcomeInteractive = buildInteractiveMessage({
+        title: '🤖 Atendimento',
+        body: text,
+        footer: fixNewlines(botConfig.welcomeFooter),
+        buttons: [
+            { type: 'quick_reply', id: 'menu_buy', text: botConfig.buyButtonText },
+            { type: 'quick_reply', id: 'menu_profile', text: botConfig.profileButtonText }
+        ]
+    });
+
+    const editType = proto.Message.ProtocolMessage.Type?.MESSAGE_EDIT || 14;
+
+    // Estratégia 1: editar mantendo interactiveMessage
+    try {
+        const editMsg = generateWAMessageFromContent(jid, {
+            protocolMessage: {
+                key: originalKey,
+                type: editType,
+                editedMessage: {
+                    interactiveMessage: welcomeInteractive
+                }
+            }
+        }, { userJid: sock.user.id });
+
+        await sock.relayMessage(jid, editMsg.message, {
+            messageId: editMsg.key.id,
+            additionalNodes: [getBizNode()]
+        });
+        console.log(`[EDIT-LOCK] Editado para boas-vindas (interactive) para ${user.idKey}`);
+        return true;
+    } catch (e) {
+        console.warn('[EDIT-LOCK] Falha ao editar interactive:', e.message);
     }
-    delete pendingLocks[user.idKey];
+
+    // Estratégia 2: editar como texto simples
+    try {
+        await sock.sendMessage(jid, { text, edit: originalKey });
+        console.log(`[EDIT-LOCK] Editado para boas-vindas (texto) para ${user.idKey}`);
+        return true;
+    } catch (e) {
+        console.warn('[EDIT-LOCK] Falha ao editar texto:', e.message);
+    }
+
+    return false;
 }
 
 async function unlockAndWelcome(jid, user) {
-    await deletePreviousLock(user);
-    await sendWelcome(jid, user);
+    const pending = pendingLocks[user.idKey];
+    let edited = false;
+
+    if (pending?.key) {
+        edited = await editLockMessageToWelcome(jid, user, pending.key);
+    }
+
+    // Se não havia mensagem de bloqueio pendente ou se a edição falhou, envia boas-vindas normal
+    if (!edited) {
+        await sendWelcome(jid, user);
+    }
+
+    delete pendingLocks[user.idKey];
     verifiedUsers[user.idKey] = { jid, verifiedAt: Date.now() };
     console.log(`[UNLOCK] Acesso liberado para ${user.idKey} (${jid})`);
 }
@@ -556,66 +626,35 @@ function startPaymentPolling() {
     }, 10000);
 }
 
-// ---- RESOLVER CANAL PELO LINK (COM FALLBACK MEX) ----
+// ---- RESOLVER JID DE LINK (GRUPO OU CANAL) ----
+async function resolveGroupJidFromLink(link) {
+    try {
+        const m = String(link).match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/i);
+        if (!m) return null;
+        const info = await withTimeout(sock.groupGetInviteInfo(m[1]), 8000, 'groupGetInviteInfo');
+        return info?.id || null;
+    } catch (e) {
+        console.warn('[LINK] Erro ao resolver grupo pelo link:', e.message);
+        return null;
+    }
+}
+
 async function resolveChannelJidFromLink(link) {
     try {
         const match = String(link).match(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/i);
         const code = match ? match[1] : String(link).trim();
         if (!code) return null;
-
-        // Tentativa 1: newsletterMetadata nativo
         if (typeof sock.newsletterMetadata === 'function') {
             try {
                 const meta = await withTimeout(sock.newsletterMetadata('invite', code), 8000, 'newsletterMetadata');
                 if (meta?.id) return meta.id;
             } catch (e) {
-                console.warn('[CHANNELS] newsletterMetadata falhou:', e.message);
+                console.warn('[CHANNEL] newsletterMetadata falhou:', e.message);
             }
         }
-
-        // Tentativa 2: consulta MEX manual (fallback para bug de invite longo)
-        try {
-            const MEX_METADATA_QUERY_ID = '6563316087069532'; // ID usado em consultas de metadata
-            const variables = {
-                fetch_creation_time: true,
-                fetch_full_image: true,
-                fetch_viewer_metadata: true,
-                input: { key: code, type: 'INVITE' }
-            };
-            const result = await withTimeout(
-                sock.query({
-                    tag: 'iq',
-                    attrs: {
-                        id: sock.generateMessageTag(),
-                        type: 'get',
-                        to: '@s.whatsapp.net',
-                        xmlns: 'w:mex'
-                    },
-                    content: [{
-                        tag: 'query',
-                        attrs: { query_id: MEX_METADATA_QUERY_ID },
-                        content: Buffer.from(JSON.stringify({ variables }), 'utf-8')
-                    }]
-                }),
-                10000,
-                'mexQuery'
-            );
-            const child = Array.isArray(result?.content) ? result.content.find(c => c && c.tag === 'result') : null;
-            if (!child || child.content == null) return null;
-            const raw = Buffer.isBuffer(child.content) ? child.content.toString('latin1') : (typeof child.content === 'string' ? child.content : '');
-            if (!raw) return null;
-            try {
-                const res = JSON.parse(raw)?.data?.xwa2_newsletter;
-                if (res?.id) return res.id;
-            } catch (_) {}
-            const m = raw.match(/(120363\d{12})@newsletter/) || raw.match(/(120363\d{12})/);
-            return m ? (m[0].includes('@') ? m[0] : `${m[1]}@newsletter`) : null;
-        } catch (e) {
-            console.warn('[CHANNELS] MEX fallback falhou:', e.message);
-            return null;
-        }
+        return null;
     } catch (e) {
-        console.warn('[CHANNELS] Erro ao resolver JID pelo link:', e.message);
+        console.warn('[CHANNEL] Erro ao resolver canal pelo link:', e.message);
         return null;
     }
 }
@@ -717,7 +756,6 @@ async function handleGroupParticipantsUpdate(update) {
         }
         if (action === 'remove' && user) {
             delete verifiedUsers[user.idKey];
-            await deletePreviousLock(user);
             await sendLockMessage(user.jid, user);
         }
     }
@@ -751,7 +789,6 @@ function startBackgroundChecks() {
                 const status = await checkMembership(user, true);
                 if (!status.ok) {
                     delete verifiedUsers[key];
-                    await deletePreviousLock(user);
                     await sendLockMessage(user.jid, user);
                 }
             } catch (e) { console.warn('[RECHECK] erro:', e.message); }
@@ -845,7 +882,7 @@ async function connectToWhatsApp(phoneNumber = null) {
                 pendingPairNumber = null;
                 startBackgroundChecks();
                 startPaymentPolling();
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups para ver os JIDs dos grupos.`);
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups, /setids ou /setlinks para configurar tudo.`);
             }
 
             if (connection === 'close') {
@@ -875,19 +912,26 @@ async function connectToWhatsApp(phoneNumber = null) {
 bot.start(async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
     await ctx.reply(
-        `🤖 *Painel do Bot (Canais + Mercado Pago)*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
-        `*Principais comandos:*\n` +
-        `/pair - Conectar WhatsApp (8 dígitos)\n` +
-        `/listgroups - Listar grupos e JIDs\n` +
-        `/setchannel - Salvar link do Canal (tenta extrair JID)\n` +
-        `/setchanneljid - JID do Canal (manual)\n` +
+        `🤖 *Painel do Bot (Edição de Bloqueio -> Welcome + Teste Solo)*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
+        `*Configurar IDs e Links:*\n` +
         `/setgroupjid - JID do Grupo\n` +
-        `/setmp - Salvar Access Token do Mercado Pago\n` +
-        `/mpstatus - Testar conexão com Mercado Pago\n` +
+        `/setchanneljid - JID do Canal\n` +
+        `/setgrouplink - Link do Grupo\n` +
+        `/setchannellink - Link do Canal\n` +
+        `/setids - Definir Grupo | Canal (JIDs)\n` +
+        `/setlinks - Definir Grupo | Canal (Links)\n` +
+        `/listgroups - Listar grupos e JIDs\n\n` +
+        `*Testes Solo (sem outra pessoa):*\n` +
+        `/testlock - Enviar mensagem de bloqueio\n` +
+        `/testjoin - Simular entrada e editar para boas-vindas\n` +
+        `/testsair - Simular saída (bloquear de novo)\n` +
+        `/testwelcome - Enviar boas-vindas direto\n\n` +
+        `*Outros:*\n` +
+        `/pair - Conectar WhatsApp (8 dígitos)\n` +
+        `/setmp - Access Token Mercado Pago\n` +
+        `/mpstatus - Testar Mercado Pago\n` +
         `/testpix - Gerar PIX de teste\n` +
-        `/testlock - Testar bloqueio\n` +
-        `/testwelcome - Testar boas-vindas\n` +
-        `/config - Ver configurações`,
+        `/config - Ver todas configurações`,
         { parse_mode: 'Markdown' }
     );
 });
@@ -907,7 +951,83 @@ bot.command('desconectar', async (ctx) => {
 
 bot.command('status', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nGrupo JID: ${botConfig.groupJid || '(vazio)'}\nCanal JID: ${botConfig.channelJid || '(vazio)'}\nMP: ${botConfig.mercadoPagoAccessToken ? '✅ configurado' : '❌ não configurado'}`);
+    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nGrupo JID: ${botConfig.groupJid || '(vazio)'}\nCanal JID: ${botConfig.channelJid || '(vazio)'}\nGrupo Link: ${botConfig.groupLink || '(vazio)'}\nCanal Link: ${botConfig.channelLink || '(vazio)'}\nMP: ${botConfig.mercadoPagoAccessToken ? '✅ configurado' : '❌ não configurado'}`);
+});
+
+// ---- CONFIGURAR IDS E LINKS A QUALQUER MOMENTO ----
+bot.command('setgroupjid', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setgroupjid\s*/i, '').trim();
+    botConfig.groupJid = raw; saveConfig();
+    await ctx.reply(`✅ JID do Grupo salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
+});
+
+bot.command('setchanneljid', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setchanneljid\s*/i, '').trim();
+    botConfig.channelJid = raw; saveConfig();
+    await ctx.reply(`✅ JID do Canal salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
+});
+
+bot.command('setgrouplink', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setgrouplink\s*/i, '').trim();
+    botConfig.groupLink = raw; saveConfig();
+    await ctx.reply(`✅ Link do Grupo salvo:\n${raw || '(vazio)'}`);
+});
+
+bot.command('setchannellink', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setchannellink\s*/i, '').trim();
+    botConfig.channelLink = raw; saveConfig();
+    await ctx.reply(`✅ Link do Canal salvo:\n${raw || '(vazio)'}`);
+});
+
+bot.command('setgroup', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setgroup\s*/i, '').trim();
+    if (!raw) return ctx.reply('Use: /setgroup https://chat.whatsapp.com/...');
+    botConfig.groupLink = raw;
+    saveConfig();
+    let jid = null;
+    if (isConnected && sock) jid = await resolveGroupJidFromLink(raw);
+    if (jid) { botConfig.groupJid = jid; saveConfig(); }
+    await ctx.reply(jid ? `✅ Grupo salvo!\nLink: ${raw}\nJID detectado: \`${jid}\`` : `✅ Link do Grupo salvo!\n${raw}`, { parse_mode: 'Markdown' });
+});
+
+bot.command('setchannel', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setchannel\s*/i, '').trim();
+    if (!raw) return ctx.reply('Use: /setchannel https://whatsapp.com/channel/...');
+    botConfig.channelLink = raw;
+    saveConfig();
+    let jid = null;
+    if (isConnected && sock) jid = await resolveChannelJidFromLink(raw);
+    if (jid) { botConfig.channelJid = jid; saveConfig(); }
+    if (jid) await ctx.reply(`✅ Canal salvo!\nLink: ${raw}\nJID do Canal: \`${jid}\``, { parse_mode: 'Markdown' });
+    else await ctx.reply(`✅ Link do Canal salvo!\n${raw}\n\nSe quiser o JID manualmente, use /setchanneljid.`);
+});
+
+bot.command('setids', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setids\s*/i, '');
+    const parts = raw.split('|').map(s => s.trim());
+    if (parts.length < 2) return ctx.reply('Use: /setids 120363...@g.us | 120363...@newsletter');
+    botConfig.groupJid = parts[0];
+    botConfig.channelJid = parts[1];
+    saveConfig();
+    await ctx.reply(`✅ IDs atualizados!\nGrupo: \`${parts[0]}\`\nCanal: \`${parts[1]}\``, { parse_mode: 'Markdown' });
+});
+
+bot.command('setlinks', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setlinks\s*/i, '');
+    const parts = raw.split('|').map(s => s.trim());
+    if (parts.length < 2) return ctx.reply('Use: /setlinks https://chat.whatsapp.com/... | https://whatsapp.com/channel/...');
+    botConfig.groupLink = parts[0];
+    botConfig.channelLink = parts[1];
+    saveConfig();
+    await ctx.reply(`✅ Links atualizados!\nGrupo: ${parts[0]}\nCanal: ${parts[1]}`);
 });
 
 bot.command('listgroups', async (ctx) => {
@@ -918,10 +1038,10 @@ bot.command('listgroups', async (ctx) => {
     try {
         const groups = await withTimeout(sock.groupFetchAllParticipating(), 8000, 'groupFetchAllParticipating');
         const list = Object.values(groups || {});
-        if (!list.length) return ctx.reply('Nenhum grupo encontrado. Entre com a conta conectada em um grupo primeiro.');
+        if (!list.length) return ctx.reply('Nenhum grupo encontrado.');
         let txt = `📋 *Grupos (${list.length})*\n\n`;
         for (const g of list) {
-            console.log(`[GRUPO] JID=${g.id} | Nome=${g.subject} | Participantes=${g.participants?.length || 0}`);
+            console.log(`[GRUPO] JID=${g.id} | Nome=${g.subject}`);
             txt += `*${g.subject || 'Sem nome'}*\n\`${g.id}\`\nParticipantes: ${g.participants?.length || 0}\n\n`;
         }
         txt += `Use:\n/setgroupjid 120363...@g.us\n/setchanneljid 120363...@g.us`;
@@ -936,43 +1056,52 @@ bot.command('listgroups', async (ctx) => {
     }
 });
 
-bot.command('setchannel', async (ctx) => {
+// ---- TESTES SOLO (SEM PRECISAR DE OUTRA PESSOA) ----
+function getTestTargetUser() {
+    const target = TEST_NUMBER || (sock?.user?.id?.split(':')[0] || '').replace(/\D/g, '');
+    if (!target) return null;
+    const jid = `${target}@s.whatsapp.net`;
+    return { jid, user: findOrCreateUser(jid) };
+}
+
+bot.command('testlock', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setchannel\s*/i, '').trim();
-    if (!raw) return ctx.reply('Use: /setchannel https://whatsapp.com/channel/...');
-    botConfig.channelLink = raw;
-    const jid = await resolveChannelJidFromLink(raw);
-    if (jid) {
-        botConfig.channelJid = jid;
-        saveConfig();
-        await ctx.reply(`✅ Canal salvo!\nLink: ${raw}\nJID do Canal: \`${jid}\``, { parse_mode: 'Markdown' });
-    } else {
-        saveConfig();
-        await ctx.reply('⚠️ Link salvo, mas não foi possível extrair o JID automaticamente.\n\nUse `/setchanneljid SEU_JID@newsletter` manualmente.', { parse_mode: 'Markdown' });
-    }
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    const t = getTestTargetUser();
+    if (!t) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    await sendLockMessage(t.jid, t.user);
+    await ctx.reply('✅ Mensagem de bloqueio enviada!\nAgora use /testjoin para ver ela sendo EDITADA para boas-vindas.');
 });
 
-bot.command('setchanneljid', async (ctx) => {
+bot.command('testjoin', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setchanneljid\s*/i, '').trim();
-    botConfig.channelJid = raw; saveConfig();
-    await ctx.reply(`✅ JID do Canal salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    const t = getTestTargetUser();
+    if (!t) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    await unlockAndWelcome(t.jid, t.user);
+    await ctx.reply('✅ Fluxo de entrada simulado!\nA mensagem de bloqueio foi editada para as boas-vindas.');
 });
 
-bot.command('setgroupjid', async (ctx) => {
+bot.command('testsair', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setgroupjid\s*/i, '').trim();
-    botConfig.groupJid = raw; saveConfig();
-    await ctx.reply(`✅ JID do Grupo salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    const t = getTestTargetUser();
+    if (!t) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    delete verifiedUsers[t.user.idKey];
+    await sendLockMessage(t.jid, t.user);
+    await ctx.reply('✅ Saída simulada!\nUsuário bloqueado novamente. Use /testjoin para testar a edição.');
 });
 
-bot.command('setgroup', async (ctx) => {
+bot.command('testwelcome', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setgroup\s*/i, '').trim();
-    botConfig.groupLink = raw; saveConfig();
-    await ctx.reply('✅ Link do botão Grupo atualizado.');
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    const t = getTestTargetUser();
+    if (!t) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    await sendWelcome(t.jid, t.user);
+    await ctx.reply('✅ Boas-vindas enviado diretamente!');
 });
 
+// ---- MERCADO PAGO ----
 bot.command('setmp', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const token = ctx.message.text.replace(/^\/setmp\s*/i, '').trim();
@@ -1004,15 +1133,14 @@ bot.command('testpix', async (ctx) => {
     if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
     if (!botConfig.mercadoPagoAccessToken) return ctx.reply('❌ Configure o Mercado Pago com /setmp.');
     const amount = parseFloat(ctx.message.text.replace(/^\/testpix\s*/i, '').replace(',', '.')) || 1.00;
-    const target = TEST_NUMBER || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
-    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
-    const jid = `${target}@s.whatsapp.net`;
-    const user = findOrCreateUser(jid);
+    const t = getTestTargetUser();
+    if (!t) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
     const service = { id: 'test', title: 'Teste PIX', price: amount, description: 'Pagamento de teste' };
-    await startPixForService(jid, user, service);
+    await startPixForService(t.jid, t.user, service);
     await ctx.reply(`✅ PIX de teste de R$ ${amount.toFixed(2)} enviado no WhatsApp!`);
 });
 
+// ---- TEXTOS E SERVIÇOS ----
 bot.command('setlockmsg', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const raw = ctx.message.text.replace(/^\/setlockmsg\s*/i, '').trim();
@@ -1021,12 +1149,68 @@ bot.command('setlockmsg', async (ctx) => {
     await ctx.reply('✅ Mensagem de bloqueio atualizada.');
 });
 
+bot.command('setlockfooter', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setlockfooter\s*/i, '').trim();
+    botConfig.lockFooter = fixNewlines(raw); saveConfig();
+    await ctx.reply('✅ Rodapé do bloqueio atualizado.');
+});
+
+bot.command('setchannelbtn', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setchannelbtn\s*/i, '').trim();
+    botConfig.channelButtonText = raw; saveConfig();
+    await ctx.reply('✅ Botão Canal atualizado.');
+});
+
+bot.command('setgroupbtn', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setgroupbtn\s*/i, '').trim();
+    botConfig.groupButtonText = raw; saveConfig();
+    await ctx.reply('✅ Botão Grupo atualizado.');
+});
+
 bot.command('setwelcome', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const raw = ctx.message.text.replace(/^\/setwelcome\s*/i, '').trim();
     if (!raw) return ctx.reply('Use: /setwelcome Seu texto');
     botConfig.welcomeText = fixNewlines(raw); saveConfig();
     await ctx.reply('✅ Boas-vindas atualizado.');
+});
+
+bot.command('setwelcomefooter', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setwelcomefooter\s*/i, '').trim();
+    botConfig.welcomeFooter = fixNewlines(raw); saveConfig();
+    await ctx.reply('✅ Rodapé do boas-vindas atualizado.');
+});
+
+bot.command('setbuybutton', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setbuybutton\s*/i, '').trim();
+    botConfig.buyButtonText = raw; saveConfig();
+    await ctx.reply('✅ Botão Comprar atualizado.');
+});
+
+bot.command('setprofilebutton', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setprofilebutton\s*/i, '').trim();
+    botConfig.profileButtonText = raw; saveConfig();
+    await ctx.reply('✅ Botão Perfil atualizado.');
+});
+
+bot.command('setbuytext', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setbuytext\s*/i, '').trim();
+    botConfig.buyMenuText = fixNewlines(raw); saveConfig();
+    await ctx.reply('✅ Texto da tela Comprar atualizado.');
+});
+
+bot.command('setservicesbutton', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setservicesbutton\s*/i, '').trim();
+    botConfig.servicesButtonText = raw; saveConfig();
+    await ctx.reply('✅ Botão Ver Serviços atualizado.');
 });
 
 bot.command('setservices', async (ctx) => {
@@ -1048,38 +1232,33 @@ bot.command('setservices', async (ctx) => {
     await ctx.reply(`✅ Serviços atualizados (${newServices.length}).`);
 });
 
+bot.command('setconfirm', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setconfirm\s*/i, '').trim();
+    botConfig.confirmText = fixNewlines(raw); saveConfig();
+    await ctx.reply('✅ Confirmação atualizada.');
+});
+
+bot.command('setprofiletext', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setprofiletext\s*/i, '').trim();
+    botConfig.profileText = fixNewlines(raw); saveConfig();
+    await ctx.reply('✅ Perfil atualizado.');
+});
+
 bot.command('config', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    let txt = `⚙️ *Configurações*\n\n`;
+    let txt = `⚙️ *Configurações Atuais*\n\n`;
     txt += `*Grupo JID:* \`${botConfig.groupJid || '(vazio)'}\`\n`;
     txt += `*Canal JID:* \`${botConfig.channelJid || '(vazio)'}\`\n`;
     txt += `*Link Grupo:* ${botConfig.groupLink}\n`;
     txt += `*Link Canal:* ${botConfig.channelLink}\n`;
+    txt += `*Botões Bloqueio:* ${botConfig.channelButtonText} | ${botConfig.groupButtonText}\n`;
+    txt += `*Botões Welcome:* ${botConfig.buyButtonText} | ${botConfig.profileButtonText}\n`;
     txt += `*Mercado Pago:* ${botConfig.mercadoPagoAccessToken ? '✅ configurado' : '❌ não configurado'}\n`;
     txt += `*Webhook MP:* ${botConfig.mpWebhookUrl || '(não definido)'}\n`;
+    txt += `*Serviços:* ${botConfig.services.length}`;
     await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
-});
-
-bot.command('testlock', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
-    const target = TEST_NUMBER || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
-    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
-    const jid = `${target}@s.whatsapp.net`;
-    const user = findOrCreateUser(jid);
-    await sendLockMessage(jid, user);
-    await ctx.reply('✅ Mensagem de bloqueio enviada!');
-});
-
-bot.command('testwelcome', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
-    const target = TEST_NUMBER || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
-    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
-    const jid = `${target}@s.whatsapp.net`;
-    const user = findOrCreateUser(jid);
-    await sendWelcome(jid, user);
-    await ctx.reply('✅ Boas-vindas enviado!');
 });
 
 bot.on('text', async (ctx) => {
