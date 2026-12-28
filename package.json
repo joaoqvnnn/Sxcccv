@@ -1,7 +1,7 @@
 {
-  "name": "whatsapp-sales-bot",
-  "version": "2.2.0",
-  "description": "Bot de vendas com verificação Canal/Grupo, listas interativas e Mercado Pago PIX",
+  "name": "whatsapp-pix-store-bot",
+  "version": "3.0.0",
+  "description": "Bot de recarga PIX via WhatsApp com painel administrativo em botões no Telegram",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -11,6 +11,7 @@
     "axios": "^1.7.9",
     "express": "^4.21.2",
     "pino": "^9.6.0",
+    "qrcode": "^1.5.4",
     "telegraf": "^4.16.3"
   },
   "engines": {
