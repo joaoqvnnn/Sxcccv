@@ -14,6 +14,8 @@ const pino = require('pino');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const axios = require('axios');
+const crypto = require('crypto');
 
 // ---- CONFIGURAÇÕES ----
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -34,9 +36,9 @@ let botConfig = {
     groupButtonText: '👥 Entrar no Grupo',
 
     channelLink: 'https://whatsapp.com/channel/SEU_CANAL',
-    channelJid: '', // @g.us (para detectar entrada/saída) ou @newsletter
+    channelJid: '',
     groupLink: 'https://chat.whatsapp.com/SEU_GRUPO',
-    groupJid: '', // 120363...@g.us
+    groupJid: '',
 
     welcomeText:
         '✨ *BEM-VINDO(A) À CENTRAL VIP* ✨\n\n👤 Olá, {number}\n💳 Saldo disponível: R$ {balance}\n\n━━━━━━━━━━━━━━━━\n🛒 Aqui você encontra streamings, apps e serviços com entrega imediata.\nEscolha uma opção abaixo para continuar:',
@@ -53,6 +55,11 @@ let botConfig = {
         '👤 *SEU PERFIL*\n\n📱 Número: {number}\n💰 Saldo: R$ {balance}\n🆔 ID de Cliente: {id}\n\n🛡️ Conta verificada e ativa.',
     confirmText:
         '✅ *PEDIDO CONFIRMADO!*\n\n🎯 Produto: {product}\n💰 Valor: R$ {price}\n⏳ Status: Processando acesso...\n\n📩 Em instantes enviaremos os dados de ativação aqui no chat.',
+
+    // Mercado Pago
+    mercadoPagoAccessToken: '',
+    mpPayerEmail: 'cliente@email.com',
+    mpWebhookUrl: '', // opcional: https://seu-app.onrender.com/webhook/mercadopago
 
     services: [
         { id: 'netflix', title: '🎬 Netflix Premium 4K', description: '4 telas + Ultra HD + Garantia', price: 19.90 },
@@ -72,14 +79,13 @@ function fixNewlines(text) {
     return String(text || '').replace(/\\n/g, '\n');
 }
 
-// ---- IDENTIDADES (suporta @s.whatsapp.net e @lid) ----
+// ---- IDENTIDADES ----
 function cleanJid(raw) {
     const s = String(raw || '').trim().toLowerCase();
     if (!s) return '';
     if (!s.includes('@')) return '';
     const [local, server] = s.split('@');
-    const localNoDevice = local.split(':')[0];
-    return `${localNoDevice}@${server}`;
+    return `${local.split(':')[0]}@${server}`;
 }
 
 function digitsOf(raw) {
@@ -96,20 +102,14 @@ function addIdentity(set, raw) {
         if (d) set.add(d);
     } else {
         const d = s.replace(/\D/g, '');
-        if (d) {
-            set.add(d);
-            set.add(`${d}@s.whatsapp.net`);
-        }
+        if (d) { set.add(d); set.add(`${d}@s.whatsapp.net`); }
     }
 }
 
 function participantIdentities(p) {
     const set = new Set();
     if (!p) return set;
-    if (typeof p === 'string') {
-        addIdentity(set, p);
-        return set;
-    }
+    if (typeof p === 'string') { addIdentity(set, p); return set; }
     addIdentity(set, p.id);
     addIdentity(set, p.phoneNumber);
     addIdentity(set, p.jid);
@@ -122,11 +122,13 @@ function intersects(a, b) {
     return false;
 }
 
-// ---- USUÁRIOS ----
-const users = {}; // idKey -> user
-const pendingLocks = {}; // idKey -> { jid, key, timestamp }
-const verifiedUsers = {}; // idKey -> { jid, verifiedAt }
-let metadataCache = {}; // groupJid -> { timestamp, participants }
+// ---- USUÁRIOS E ESTADOS ----
+const users = {};
+const pendingLocks = {};
+const verifiedUsers = {};
+const pendingPayments = {};
+let metadataCache = {};
+let paymentPollTimer = null;
 
 function findOrCreateUser(jid, msgKey = null) {
     const identities = new Set();
@@ -143,7 +145,7 @@ function findOrCreateUser(jid, msgKey = null) {
     if (!users[idKey]) {
         users[idKey] = {
             idKey,
-            jid, // JID para responder no privado
+            jid,
             number: primaryNumber,
             balance: (Math.random() * 100 + 10).toFixed(2),
             id: 'USR' + Math.floor(Math.random() * 9000 + 1000),
@@ -181,19 +183,15 @@ process.on('uncaughtException', (err) => console.error('[uncaughtException]', er
 process.on('unhandledRejection', (reason) => console.error('[unhandledRejection]', reason?.message || reason));
 
 // ---- CONEXÃO ----
-function clearAuthDir() {
-    try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {}
-}
+function clearAuthDir() { try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {} }
 
 async function closeSocket() {
     connGeneration++;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (autoVerifyTimer) { clearInterval(autoVerifyTimer); autoVerifyTimer = null; }
     if (recheckTimer) { clearInterval(recheckTimer); recheckTimer = null; }
-    if (sock) {
-        try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {}
-        sock = null;
-    }
+    if (paymentPollTimer) { clearInterval(paymentPollTimer); paymentPollTimer = null; }
+    if (sock) { try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {} sock = null; }
     isConnected = false;
     pairingCodeRequested = false;
 }
@@ -230,19 +228,12 @@ async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
         if (b.type === 'cta_url') {
             return {
                 name: 'cta_url',
-                buttonParamsJson: JSON.stringify({
-                    display_text: b.text,
-                    url: b.url,
-                    merchant_url: b.url
-                })
+                buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url, merchant_url: b.url })
             };
         }
         return {
             name: 'quick_reply',
-            buttonParamsJson: JSON.stringify({
-                display_text: b.text,
-                id: b.id
-            })
+            buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id })
         };
     });
 
@@ -250,19 +241,13 @@ async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
         header: { title: title || '', hasMediaAttachment: false },
         body: { text: body },
         footer: { text: footer || '' },
-        nativeFlowMessage: {
-            buttons: nativeButtons,
-            messageParamsJson: ''
-        }
+        nativeFlowMessage: { buttons: nativeButtons, messageParamsJson: '' }
     });
 
     const msg = generateWAMessageFromContent(jid, {
         viewOnceMessage: {
             message: {
-                messageContextInfo: {
-                    deviceListMetadata: {},
-                    deviceListMetadataVersion: 2
-                },
+                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
                 interactiveMessage
             }
         }
@@ -282,9 +267,7 @@ async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
 async function getGroupParticipants(groupJid, force = false) {
     if (!groupJid || !groupJid.endsWith('@g.us')) return null;
     const cached = metadataCache[groupJid];
-    if (!force && cached && Date.now() - cached.timestamp < 3000) {
-        return cached.participants;
-    }
+    if (!force && cached && Date.now() - cached.timestamp < 3000) return cached.participants;
     try {
         const meta = await sock.groupMetadata(groupJid);
         const participants = meta.participants || [];
@@ -300,8 +283,7 @@ async function isUserInGroup(groupJid, user, force = false) {
     const participants = await getGroupParticipants(groupJid, force);
     if (!participants || !participants.length) return false;
     for (const p of participants) {
-        const pIds = participantIdentities(p);
-        if (intersects(user.identities, pIds)) return true;
+        if (intersects(user.identities, participantIdentities(p))) return true;
     }
     return false;
 }
@@ -309,28 +291,18 @@ async function isUserInGroup(groupJid, user, force = false) {
 async function checkMembership(user, force = false) {
     const hasGroup = !!botConfig.groupJid;
     const hasChannel = !!botConfig.channelJid;
-
-    if (!hasGroup && !hasChannel) {
-        return { ok: false, reason: 'no_config', inGroup: false, inChannel: false };
-    }
+    if (!hasGroup && !hasChannel) return { ok: false, reason: 'no_config', inGroup: false, inChannel: false };
 
     let inGroup = true;
-    if (hasGroup) {
-        inGroup = await isUserInGroup(botConfig.groupJid, user, force);
-    }
+    if (hasGroup) inGroup = await isUserInGroup(botConfig.groupJid, user, force);
 
     let inChannel = true;
     if (hasChannel) {
-        if (botConfig.channelJid.endsWith('@g.us')) {
-            inChannel = await isUserInGroup(botConfig.channelJid, user, force);
-        } else if (botConfig.channelJid.endsWith('@newsletter')) {
-            // Baileys não expõe lista de seguidores de @newsletter.
-            // Para detectar saída automaticamente, use um grupo/Comunidade (@g.us) como canal.
+        if (botConfig.channelJid.endsWith('@g.us')) inChannel = await isUserInGroup(botConfig.channelJid, user, force);
+        else if (botConfig.channelJid.endsWith('@newsletter')) {
             inChannel = true;
-            console.warn('[VERIFY] channelJid é @newsletter: não é possível verificar seguidores/ saída automaticamente.');
-        } else {
-            inChannel = false;
-        }
+            console.warn('[VERIFY] channelJid é @newsletter: não é possível verificar seguidores/saída automaticamente.');
+        } else inChannel = false;
     }
 
     return { inGroup, inChannel, ok: inGroup && inChannel };
@@ -342,19 +314,13 @@ async function sendLockMessage(jid, user) {
         { type: 'cta_url', text: botConfig.channelButtonText, url: botConfig.channelLink },
         { type: 'cta_url', text: botConfig.groupButtonText, url: botConfig.groupLink }
     ];
-
     const sent = await sendInteractiveButtons(jid, {
         title: '🔒 Acesso Restrito',
         body: fixNewlines(botConfig.lockMessage),
         footer: fixNewlines(botConfig.lockFooter),
         buttons
     });
-
-    pendingLocks[user.idKey] = {
-        jid,
-        key: sent.key,
-        timestamp: Date.now()
-    };
+    pendingLocks[user.idKey] = { jid, key: sent.key, timestamp: Date.now() };
     delete verifiedUsers[user.idKey];
     console.log(`[LOCK] Enviado bloqueio para ${user.idKey} (${jid})`);
 }
@@ -362,11 +328,8 @@ async function sendLockMessage(jid, user) {
 async function deletePreviousLock(user) {
     const pending = pendingLocks[user.idKey];
     if (pending?.key) {
-        try {
-            await sock.sendMessage(pending.jid, { delete: pending.key });
-        } catch (e) {
-            console.warn('[LOCK] Falha ao apagar bloqueio:', e.message);
-        }
+        try { await sock.sendMessage(pending.jid, { delete: pending.key }); }
+        catch (e) { console.warn('[LOCK] Falha ao apagar bloqueio:', e.message); }
     }
     delete pendingLocks[user.idKey];
 }
@@ -382,7 +345,6 @@ async function sendWelcome(jid, user) {
     const text = fixNewlines(botConfig.welcomeText)
         .replace(/{number}/g, user.number)
         .replace(/{balance}/g, user.balance);
-
     await sendInteractiveButtons(jid, {
         title: '🤖 Atendimento',
         body: text,
@@ -398,7 +360,6 @@ async function sendBuyMenu(jid, user) {
     const text = fixNewlines(botConfig.buyMenuText)
         .replace(/{number}/g, user.number)
         .replace(/{balance}/g, user.balance);
-
     await sock.sendMessage(jid, {
         list: {
             title: '🛒 Comprar Produto',
@@ -432,19 +393,202 @@ async function sendConfirmation(jid, product) {
     await sock.sendMessage(jid, { text });
 }
 
+// ---- MERCADO PAGO ----
+function getMpHeaders() {
+    return {
+        Authorization: `Bearer ${botConfig.mercadoPagoAccessToken}`,
+        'Content-Type': 'application/json'
+    };
+}
+
+async function mpCreatePix(amount, description, externalReference, payerEmail) {
+    if (!botConfig.mercadoPagoAccessToken) throw new Error('Access Token do Mercado Pago não configurado.');
+    const body = {
+        transaction_amount: Number(amount),
+        description,
+        payment_method_id: 'pix',
+        payer: { email: payerEmail || botConfig.mpPayerEmail || 'cliente@email.com' },
+        external_reference: externalReference
+    };
+    if (botConfig.mpWebhookUrl) body.notification_url = botConfig.mpWebhookUrl;
+
+    const res = await axios.post('https://api.mercadopago.com/v1/payments', body, {
+        headers: {
+            ...getMpHeaders(),
+            'X-Idempotency-Key': crypto.randomUUID()
+        },
+        timeout: 20000
+    });
+    return res.data;
+}
+
+async function mpGetPayment(paymentId) {
+    const res = await axios.get(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+        headers: getMpHeaders(),
+        timeout: 15000
+    });
+    return res.data;
+}
+
+async function sendPixToUser(jid, user, service, payment) {
+    const tx = payment.point_of_interaction?.transaction_data || {};
+    const qrCode = tx.qr_code || '';
+    const qrBase64 = tx.qr_code_base64 || '';
+    const ticketUrl = tx.ticket_url || '';
+
+    const caption =
+        `🛒 *Pagamento PIX*\n\n` +
+        `🎯 Produto: ${service.title}\n` +
+        `💰 Valor: R$ ${Number(service.price).toFixed(2).replace('.', ',')}\n` +
+        `🆔 Pagamento: ${payment.id}\n\n` +
+        `👉 Pague com PIX para liberar o acesso automaticamente.`;
+
+    if (qrBase64) {
+        const cleanBase64 = qrBase64.replace(/^data:image\/\w+;base64,/, '');
+        try {
+            await sock.sendMessage(jid, {
+                image: Buffer.from(cleanBase64, 'base64'),
+                caption
+            });
+        } catch (e) {
+            await sock.sendMessage(jid, { text: caption });
+        }
+    } else {
+        await sock.sendMessage(jid, { text: caption });
+    }
+
+    if (qrCode) {
+        await sock.sendMessage(jid, {
+            text: `📋 *Copia e Cola PIX:*\n\n${qrCode}`
+        });
+    }
+
+    if (ticketUrl) {
+        await sock.sendMessage(jid, { text: `🔗 Link do pagamento:\n${ticketUrl}` });
+    }
+}
+
+async function startPixForService(jid, user, service) {
+    try {
+        const payment = await mpCreatePix(
+            service.price,
+            service.title,
+            `user_${user.idKey}_${service.id}_${Date.now()}`,
+            `${user.number}@whatsapp.local`
+        );
+        pendingPayments[payment.id] = {
+            paymentId: payment.id,
+            jid,
+            userId: user.idKey,
+            service,
+            amount: service.price,
+            createdAt: Date.now(),
+            attempts: 0
+        };
+        await sendPixToUser(jid, user, service, payment);
+        console.log(`[MP] PIX criado: ${payment.id} para ${user.idKey} - ${service.id}`);
+    } catch (e) {
+        console.error('[MP] Erro ao criar PIX:', e.response?.data || e.message);
+        await sock.sendMessage(jid, {
+            text: `❌ Não foi possível gerar o PIX agora.\n\nDetalhe: ${e.response?.data?.message || e.message}`
+        });
+    }
+}
+
+async function onPaymentApproved(paymentId) {
+    const info = pendingPayments[paymentId];
+    if (!info) return;
+    delete pendingPayments[paymentId];
+    const user = users[info.userId] || findOrCreateUser(info.jid);
+    await sendConfirmation(info.jid, info.service);
+    await sock.sendMessage(info.jid, {
+        text: `✅ *Pagamento aprovado!*\n\n🎯 ${info.service.title}\n💰 R$ ${Number(info.amount).toFixed(2).replace('.', ',')}\n\nSeu acesso foi liberado. Obrigado!`
+    });
+    console.log(`[MP] Pagamento aprovado: ${paymentId} para ${info.userId}`);
+}
+
+async function checkPaymentStatus(paymentId) {
+    try {
+        const payment = await mpGetPayment(paymentId);
+        if (payment.status === 'approved') {
+            await onPaymentApproved(paymentId);
+            return true;
+        }
+        if (['cancelled', 'rejected', 'refunded', 'charged_back'].includes(payment.status)) {
+            const info = pendingPayments[paymentId];
+            if (info) {
+                await sock.sendMessage(info.jid, { text: `❌ O pagamento ${paymentId} não foi aprovado (${payment.status}).` });
+                delete pendingPayments[paymentId];
+            }
+        }
+        return false;
+    } catch (e) {
+        console.warn(`[MP] Erro ao consultar pagamento ${paymentId}:`, e.response?.data?.message || e.message);
+        return false;
+    }
+}
+
+function startPaymentPolling() {
+    if (paymentPollTimer) clearInterval(paymentPollTimer);
+    paymentPollTimer = setInterval(async () => {
+        if (!isConnected || !sock) return;
+        for (const paymentId of Object.keys(pendingPayments)) {
+            const info = pendingPayments[paymentId];
+            if (!info) continue;
+            info.attempts++;
+            if (info.attempts > 90) { // ~15 minutos
+                delete pendingPayments[paymentId];
+                await sock.sendMessage(info.jid, { text: `⏰ O PIX ${paymentId} expirou. Gere um novo pagamento.` });
+                continue;
+            }
+            await checkPaymentStatus(paymentId);
+        }
+    }, 10000);
+}
+
+// ---- CANAIS (NEWSLETTERS) ----
+async function listSubscribedChannels() {
+    try {
+        if (typeof sock.newsletterFetchAllParticipating === 'function') {
+            const res = await sock.newsletterFetchAllParticipating();
+            return Object.values(res || {}).map(n => ({
+                id: n.id || '',
+                name: n.name || n.subject || ''
+            }));
+        }
+        if (typeof sock.newsletterSubscribed === 'function') {
+            const res = await sock.newsletterSubscribed();
+            const arr = Array.isArray(res) ? res : Object.values(res || {});
+            return arr.map(n => ({ id: n.id || '', name: n.name || '' }));
+        }
+    } catch (e) {
+        console.warn('[CHANNELS] Erro ao listar canais:', e.message);
+    }
+    return [];
+}
+
+async function resolveChannelJidFromLink(link) {
+    try {
+        if (typeof sock.newsletterMetadata !== 'function') return null;
+        const match = String(link).match(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/i);
+        const code = match ? match[1] : String(link).trim();
+        const meta = await sock.newsletterMetadata('invite', code);
+        return meta?.id || null;
+    } catch (e) {
+        console.warn('[CHANNELS] Erro ao resolver JID pelo link:', e.message);
+        return null;
+    }
+}
+
 // ---- FLUXO DE ENTRADA ----
 async function handleEntry(jid, user) {
     console.log(`[ENTRY] ${user.idKey} -> checkMembership`);
     const status = await checkMembership(user, true);
-
     if (!status.ok) {
         const pending = pendingLocks[user.idKey];
-        if (!pending || Date.now() - pending.timestamp > 30 * 1000) {
-            await sendLockMessage(jid, user);
-        }
+        if (!pending || Date.now() - pending.timestamp > 30 * 1000) await sendLockMessage(jid, user);
         return;
     }
-
     await unlockAndWelcome(jid, user);
 }
 
@@ -456,15 +600,9 @@ function extractInteractiveResponse(msg) {
     if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
     if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
 
-    if (m.buttonsResponseMessage?.selectedButtonId) {
-        return { type: 'template', id: m.buttonsResponseMessage.selectedButtonId };
-    }
-    if (m.templateButtonReplyMessage?.selectedId) {
-        return { type: 'template', id: m.templateButtonReplyMessage.selectedId };
-    }
-    if (m.listResponseMessage?.singleSelectReply?.selectedRowId) {
-        return { type: 'list', id: m.listResponseMessage.singleSelectReply.selectedRowId };
-    }
+    if (m.buttonsResponseMessage?.selectedButtonId) return { type: 'template', id: m.buttonsResponseMessage.selectedButtonId };
+    if (m.templateButtonReplyMessage?.selectedId) return { type: 'template', id: m.templateButtonReplyMessage.selectedId };
+    if (m.listResponseMessage?.singleSelectReply?.selectedRowId) return { type: 'list', id: m.listResponseMessage.singleSelectReply.selectedRowId };
     if (m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
         try {
             const params = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
@@ -487,14 +625,8 @@ async function handleInteractiveReply(msg, jid, user) {
     }
 
     if (response.type === 'template') {
-        if (response.id === 'menu_buy') {
-            await sendBuyMenu(jid, user);
-            return true;
-        }
-        if (response.id === 'menu_profile') {
-            await sendProfile(jid, user);
-            return true;
-        }
+        if (response.id === 'menu_buy') { await sendBuyMenu(jid, user); return true; }
+        if (response.id === 'menu_profile') { await sendProfile(jid, user); return true; }
     }
 
     if (response.type === 'list') {
@@ -502,11 +634,15 @@ async function handleInteractiveReply(msg, jid, user) {
         if (selectedId && selectedId.startsWith('buy_')) {
             const serviceId = selectedId.replace('buy_', '');
             const service = botConfig.services.find(s => s.id === serviceId);
-            if (service) await sendConfirmation(jid, service);
+            if (!service) return true;
+            if (botConfig.mercadoPagoAccessToken) {
+                await startPixForService(jid, user, service);
+            } else {
+                await sendConfirmation(jid, service);
+            }
             return true;
         }
     }
-
     return false;
 }
 
@@ -523,16 +659,12 @@ async function handleTextMessage(msg, jid, user) {
         return;
     }
 
-    // Se estiver bloqueado ou pendente, verifica a cada mensagem
     if (pendingLocks[user.idKey] || !verifiedUsers[user.idKey]) {
         const status = await checkMembership(user, true);
-        if (status.ok) {
-            await unlockAndWelcome(jid, user);
-        } else {
+        if (status.ok) await unlockAndWelcome(jid, user);
+        else {
             const pending = pendingLocks[user.idKey];
-            if (!pending || Date.now() - pending.timestamp > 30 * 1000) {
-                await sendLockMessage(jid, user);
-            }
+            if (!pending || Date.now() - pending.timestamp > 30 * 1000) await sendLockMessage(jid, user);
         }
     }
 }
@@ -541,29 +673,21 @@ async function handleTextMessage(msg, jid, user) {
 async function handleGroupParticipantsUpdate(update) {
     const { id: groupJid, participants, action } = update;
     console.log(`[GROUP-UPDATE] action=${action} groupJid=${groupJid} participants=${(participants || []).map(p => typeof p === 'string' ? p : p.id).join(', ')}`);
-
     delete metadataCache[groupJid];
-
     const isTrackedGroup = groupJid === botConfig.groupJid || groupJid === botConfig.channelJid;
     if (!isTrackedGroup) return;
 
     for (const p of participants || []) {
         const user = findUserByParticipant(p);
-
         if (action === 'add') {
             if (!user) continue;
             const status = await checkMembership(user, true);
-            if (status.ok) {
-                console.log(`[AUTO-UNLOCK] ${user.idKey} entrou em ${groupJid} e completou requisitos`);
-                await unlockAndWelcome(user.jid, user);
-            }
+            if (status.ok) await unlockAndWelcome(user.jid, user);
         }
-
         if (action === 'remove') {
             if (!user) continue;
             console.log(`[AUTO-REVOKE] ${user.idKey} saiu de ${groupJid}`);
             delete verifiedUsers[user.idKey];
-            // Apaga bloqueio antigo se existir e manda novo bloqueio no privado
             await deletePreviousLock(user);
             await sendLockMessage(user.jid, user);
         }
@@ -575,26 +699,19 @@ function startBackgroundChecks() {
     if (autoVerifyTimer) clearInterval(autoVerifyTimer);
     if (recheckTimer) clearInterval(recheckTimer);
 
-    // 1) Usuários com bloqueio pendente: verifica se já entraram
     autoVerifyTimer = setInterval(async () => {
         if (!isConnected || !sock) return;
         for (const key of Object.keys(pendingLocks)) {
             const pending = pendingLocks[key];
             const user = users[key];
-            if (!pending || !user) continue;
-            if (Date.now() - pending.timestamp < 4000) continue;
+            if (!pending || !user || Date.now() - pending.timestamp < 4000) continue;
             try {
                 const status = await checkMembership(user, true);
-                if (status.ok) {
-                    await unlockAndWelcome(pending.jid, user);
-                }
-            } catch (e) {
-                console.warn('[AUTO-VERIFY] erro:', e.message);
-            }
+                if (status.ok) await unlockAndWelcome(pending.jid, user);
+            } catch (e) { console.warn('[AUTO-VERIFY] erro:', e.message); }
         }
     }, 5000);
 
-    // 2) Usuários já liberados: se saíram do grupo/canal, revoga e bloqueia de novo
     recheckTimer = setInterval(async () => {
         if (!isConnected || !sock) return;
         for (const key of Object.keys(verifiedUsers)) {
@@ -604,14 +721,11 @@ function startBackgroundChecks() {
             try {
                 const status = await checkMembership(user, true);
                 if (!status.ok) {
-                    console.log(`[RECHECK-REVOKE] ${key} não está mais nos requisitos`);
                     delete verifiedUsers[key];
                     await deletePreviousLock(user);
                     await sendLockMessage(user.jid, user);
                 }
-            } catch (e) {
-                console.warn('[RECHECK] erro:', e.message);
-            }
+            } catch (e) { console.warn('[RECHECK] erro:', e.message); }
         }
     }, 12000);
 }
@@ -622,9 +736,9 @@ async function connectToWhatsApp(phoneNumber = null) {
     try {
         if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true });
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-
         let version;
-        try { const res = await fetchLatestBaileysVersion(); version = res.version; } catch (e) { version = [2, 3000, 1023223821]; }
+        try { const res = await fetchLatestBaileysVersion(); version = res.version; }
+        catch (e) { version = [2, 3000, 1023223821]; }
         if (myGen !== connGeneration) return;
 
         sock = makeWASocket({
@@ -642,16 +756,11 @@ async function connectToWhatsApp(phoneNumber = null) {
 
         sock.ev.on('creds.update', saveCreds);
 
-        // Debug de grupos ao carregar/atualizar
         sock.ev.on('groups.upsert', (groups) => {
-            for (const g of groups) {
-                console.log(`[DEBUG-GRUPO-UPSERT] JID=${g.id} | Nome=${g.subject}`);
-            }
+            for (const g of groups) console.log(`[DEBUG-GRUPO-UPSERT] JID=${g.id} | Nome=${g.subject}`);
         });
         sock.ev.on('groups.update', (updates) => {
-            for (const g of updates) {
-                console.log(`[DEBUG-GRUPO-UPDATE] JID=${g.id} | Nome=${g.subject}`);
-            }
+            for (const g of updates) console.log(`[DEBUG-GRUPO-UPDATE] JID=${g.id} | Nome=${g.subject}`);
         });
 
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -664,27 +773,18 @@ async function connectToWhatsApp(phoneNumber = null) {
                 const content = normalizeMessageContent(msg.message);
                 const textPreview = content?.conversation || content?.extendedTextMessage?.text || '';
 
-                // Log de JID para grupos (ajuda a pegar o JID no Render)
                 if (jid.endsWith('@g.us')) {
                     console.log(`[DEBUG-GROUP-MSG] groupJid=${jid} | autor=${msg.key.participant || ''} | fromMe=${!!msg.key.fromMe} | texto=${String(textPreview).slice(0, 50)}`);
                     continue;
                 }
+                if (jid === 'status@broadcast' || msg.key.fromMe) continue;
 
-                if (jid === 'status@broadcast') continue;
-                if (msg.key.fromMe) continue;
-
-                // Log de DM / LID
-                console.log(`[DEBUG-DM] remoteJid=${jid} | senderPn=${msg.key.senderPn || ''} | participant=${msg.key.participant || ''}`);
-
+                console.log(`[DEBUG-DM] remoteJid=${jid} | senderPn=${msg.key.senderPn || ''}`);
                 const user = findOrCreateUser(jid, msg.key);
                 try {
-                    const handledInteractive = await handleInteractiveReply(msg, jid, user);
-                    if (!handledInteractive) {
-                        await handleTextMessage(msg, jid, user);
-                    }
-                } catch (e) {
-                    console.error('Erro ao processar msg:', e.message);
-                }
+                    const handled = await handleInteractiveReply(msg, jid, user);
+                    if (!handled) await handleTextMessage(msg, jid, user);
+                } catch (e) { console.error('Erro ao processar msg:', e.message); }
             }
         });
 
@@ -717,13 +817,15 @@ async function connectToWhatsApp(phoneNumber = null) {
                 pairingCodeRequested = false;
                 pendingPairNumber = null;
                 startBackgroundChecks();
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups para ver os JIDs dos grupos.`);
-                // Loga todos os grupos no Render assim que conectar
+                startPaymentPolling();
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups ou /listchannels.`);
                 try {
                     const groups = await sock.groupFetchAllParticipating();
-                    for (const g of Object.values(groups)) {
-                        console.log(`[DEBUG-GRUPO] JID=${g.id} | Nome=${g.subject}`);
-                    }
+                    for (const g of Object.values(groups)) console.log(`[DEBUG-GRUPO] JID=${g.id} | Nome=${g.subject}`);
+                } catch (e) {}
+                try {
+                    const channels = await listSubscribedChannels();
+                    for (const c of channels) console.log(`[DEBUG-CANAL] JID=${c.id} | Nome=${c.name}`);
                 } catch (e) {}
             }
 
@@ -731,6 +833,7 @@ async function connectToWhatsApp(phoneNumber = null) {
                 isConnected = false;
                 if (autoVerifyTimer) { clearInterval(autoVerifyTimer); autoVerifyTimer = null; }
                 if (recheckTimer) { clearInterval(recheckTimer); recheckTimer = null; }
+                if (paymentPollTimer) { clearInterval(paymentPollTimer); paymentPollTimer = null; }
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 if (statusCode === DisconnectReason.restartRequired || statusCode === 515) {
                     await bot.telegram.sendMessage(ADMIN_CHAT_ID, '🔄 Código aceito! Finalizando conexão...');
@@ -753,19 +856,20 @@ async function connectToWhatsApp(phoneNumber = null) {
 bot.start(async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
     await ctx.reply(
-        `🤖 *Painel do Bot (Verificação Automática)*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
+        `🤖 *Painel do Bot (Canais + Mercado Pago)*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
         `*Principais comandos:*\n` +
-        `/pair - Conectar WhatsApp (código 8 dígitos)\n` +
+        `/pair - Conectar WhatsApp (8 dígitos)\n` +
         `/listgroups - Listar grupos e JIDs\n` +
-        `/setgroupjid - Definir JID do Grupo\n` +
-        `/setchanneljid - Definir JID do Canal (@g.us)\n` +
-        `/setgroup - Link do Grupo\n` +
-        `/setchannel - Link do Canal\n` +
-        `/testlock - Testar mensagem de bloqueio\n` +
+        `/listchannels - Listar canais e JIDs\n` +
+        `/setchannel - Salvar link do Canal (extrai JID)\n` +
+        `/setgroupjid - JID do Grupo\n` +
+        `/setchanneljid - JID do Canal\n` +
+        `/setmp - Salvar Access Token do Mercado Pago\n` +
+        `/mpstatus - Testar conexão com Mercado Pago\n` +
+        `/testpix - Gerar PIX de teste\n` +
+        `/testlock - Testar bloqueio\n` +
         `/testwelcome - Testar boas-vindas\n` +
-        `/config - Ver tudo configurado\n` +
-        `/desconectar - Limpar sessão\n` +
-        `/status - Ver status`,
+        `/config - Ver configurações`,
         { parse_mode: 'Markdown' }
     );
 });
@@ -785,7 +889,7 @@ bot.command('desconectar', async (ctx) => {
 
 bot.command('status', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nGrupo JID: ${botConfig.groupJid || '(vazio)'}\nCanal JID: ${botConfig.channelJid || '(vazio)'}`);
+    await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nGrupo JID: ${botConfig.groupJid || '(vazio)'}\nCanal JID: ${botConfig.channelJid || '(vazio)'}\nMP: ${botConfig.mercadoPagoAccessToken ? '✅ configurado' : '❌ não configurado'}`);
 });
 
 bot.command('listgroups', async (ctx) => {
@@ -795,56 +899,108 @@ bot.command('listgroups', async (ctx) => {
         const groups = await sock.groupFetchAllParticipating();
         const list = Object.values(groups);
         if (!list.length) return ctx.reply('Nenhum grupo encontrado. Entre com a conta conectada em um grupo primeiro.');
-        console.log('==== LISTA DE GRUPOS ====');
         let txt = `📋 *Grupos (${list.length})*\n\n`;
         for (const g of list) {
             console.log(`[GRUPO] JID=${g.id} | Nome=${g.subject} | Participantes=${g.participants?.length || 0}`);
             txt += `*${g.subject || 'Sem nome'}*\n\`${g.id}\`\nParticipantes: ${g.participants?.length || 0}\n\n`;
         }
-        txt += `Copie o JID e use:\n/setgroupjid 120363...@g.us\n/setchanneljid 120363...@g.us`;
-        // Telegram limita 4096 chars; envia em pedaços se necessário
-        if (txt.length <= 4000) {
-            await ctx.reply(txt, { parse_mode: 'Markdown' });
-        } else {
-            for (let i = 0; i < txt.length; i += 3800) {
-                await ctx.reply(txt.slice(i, i + 3800), { parse_mode: 'Markdown' });
-            }
+        txt += `Use:\n/setgroupjid 120363...@g.us\n/setchanneljid 120363...@g.us`;
+        if (txt.length <= 4000) await ctx.reply(txt, { parse_mode: 'Markdown' });
+        else {
+            for (let i = 0; i < txt.length; i += 3800) await ctx.reply(txt.slice(i, i + 3800), { parse_mode: 'Markdown' });
         }
-    } catch (e) {
-        await ctx.reply(`❌ Erro ao listar grupos: ${e.message}`);
-    }
+    } catch (e) { await ctx.reply(`❌ Erro ao listar grupos: ${e.message}`); }
 });
 
-bot.command('setgroupjid', async (ctx) => {
+bot.command('listchannels', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setgroupjid\s*/i, '').trim();
-    botConfig.groupJid = raw;
-    saveConfig();
-    await ctx.reply(`✅ JID do Grupo salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
-});
-
-bot.command('setchanneljid', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setchanneljid\s*/i, '').trim();
-    botConfig.channelJid = raw;
-    saveConfig();
-    await ctx.reply(`✅ JID do Canal salvo:\n\`${raw || '(vazio)'}\`\n\nDica: use um grupo/Comunidade (@g.us) para detectar saída automaticamente.`, { parse_mode: 'Markdown' });
-});
-
-bot.command('setgroup', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setgroup\s*/i, '').trim();
-    botConfig.groupLink = raw;
-    saveConfig();
-    await ctx.reply('✅ Link do botão Grupo atualizado.');
+    if (!isConnected || !sock) return ctx.reply('❌ WhatsApp não conectado.');
+    try {
+        const channels = await listSubscribedChannels();
+        if (!channels.length) {
+            let txt = `📢 *Canais*\n\nO Baileys não retornou a lista de canais seguidos nesta versão.\n\n`;
+            if (botConfig.channelJid) txt += `Canal configurado:\n\`${botConfig.channelJid}\`\nLink: ${botConfig.channelLink}\n\n`;
+            txt += `Para descobrir o ID de um canal, use:\n/setchannel https://whatsapp.com/channel/SEU_CODIGO`;
+            return ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
+        }
+        let txt = `📢 *Canais (${channels.length})*\n\n`;
+        for (const c of channels) {
+            console.log(`[CANAL] JID=${c.id} | Nome=${c.name}`);
+            txt += `*${c.name || 'Sem nome'}*\n\`${c.id}\`\n\n`;
+        }
+        txt += `Use:\n/setchanneljid 120363...@newsletter`;
+        await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
+    } catch (e) { await ctx.reply(`❌ Erro ao listar canais: ${e.message}`); }
 });
 
 bot.command('setchannel', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const raw = ctx.message.text.replace(/^\/setchannel\s*/i, '').trim();
+    if (!raw) return ctx.reply('Use: /setchannel https://whatsapp.com/channel/...');
     botConfig.channelLink = raw;
+    const jid = await resolveChannelJidFromLink(raw);
+    if (jid) botConfig.channelJid = jid;
     saveConfig();
-    await ctx.reply('✅ Link do botão Canal atualizado.');
+    if (jid) await ctx.reply(`✅ Canal salvo!\nLink: ${raw}\nJID do Canal: \`${jid}\``, { parse_mode: 'Markdown' });
+    else await ctx.reply('✅ Link do Canal salvo, mas não foi possível extrair o JID automaticamente. Use /setchanneljid se souber.');
+});
+
+bot.command('setchanneljid', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setchanneljid\s*/i, '').trim();
+    botConfig.channelJid = raw; saveConfig();
+    await ctx.reply(`✅ JID do Canal salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
+});
+
+bot.command('setgroupjid', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setgroupjid\s*/i, '').trim();
+    botConfig.groupJid = raw; saveConfig();
+    await ctx.reply(`✅ JID do Grupo salvo:\n\`${raw || '(vazio)'}\``, { parse_mode: 'Markdown' });
+});
+
+bot.command('setgroup', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const raw = ctx.message.text.replace(/^\/setgroup\s*/i, '').trim();
+    botConfig.groupLink = raw; saveConfig();
+    await ctx.reply('✅ Link do botão Grupo atualizado.');
+});
+
+bot.command('setmp', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    const token = ctx.message.text.replace(/^\/setmp\s*/i, '').trim();
+    if (!token) return ctx.reply('Use: /setmp SEU_ACCESS_TOKEN');
+    botConfig.mercadoPagoAccessToken = token;
+    saveConfig();
+    await ctx.reply('✅ Access Token do Mercado Pago salvo.');
+});
+
+bot.command('mpstatus', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    if (!botConfig.mercadoPagoAccessToken) return ctx.reply('❌ Access Token não configurado. Use /setmp.');
+    try {
+        const res = await axios.get('https://api.mercadopago.com/v1/payments/search?limit=1', {
+            headers: getMpHeaders(),
+            timeout: 15000
+        });
+        await ctx.reply(`✅ Mercado Pago conectado!\nStatus HTTP: ${res.status}`);
+    } catch (e) {
+        await ctx.reply(`❌ Falha ao conectar no Mercado Pago:\n${e.response?.data?.message || e.message}`);
+    }
+});
+
+bot.command('testpix', async (ctx) => {
+    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
+    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
+    if (!botConfig.mercadoPagoAccessToken) return ctx.reply('❌ Configure o Mercado Pago com /setmp.');
+    const amount = parseFloat(ctx.message.text.replace(/^\/testpix\s*/i, '').replace(',', '.')) || 1.00;
+    const target = TEST_NUMBER || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
+    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
+    const jid = `${target}@s.whatsapp.net`;
+    const user = findOrCreateUser(jid);
+    const service = { id: 'test', title: 'Teste PIX', price: amount, description: 'Pagamento de teste' };
+    await startPixForService(jid, user, service);
+    await ctx.reply(`✅ PIX de teste de R$ ${amount.toFixed(2)} enviado no WhatsApp!`);
 });
 
 bot.command('setlockmsg', async (ctx) => {
@@ -855,68 +1011,12 @@ bot.command('setlockmsg', async (ctx) => {
     await ctx.reply('✅ Mensagem de bloqueio atualizada.');
 });
 
-bot.command('setlockfooter', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setlockfooter\s*/i, '').trim();
-    botConfig.lockFooter = fixNewlines(raw); saveConfig();
-    await ctx.reply('✅ Rodapé do bloqueio atualizado.');
-});
-
-bot.command('setchannelbtn', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setchannelbtn\s*/i, '').trim();
-    botConfig.channelButtonText = raw; saveConfig();
-    await ctx.reply('✅ Botão Canal atualizado.');
-});
-
-bot.command('setgroupbtn', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setgroupbtn\s*/i, '').trim();
-    botConfig.groupButtonText = raw; saveConfig();
-    await ctx.reply('✅ Botão Grupo atualizado.');
-});
-
 bot.command('setwelcome', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const raw = ctx.message.text.replace(/^\/setwelcome\s*/i, '').trim();
     if (!raw) return ctx.reply('Use: /setwelcome Seu texto');
     botConfig.welcomeText = fixNewlines(raw); saveConfig();
     await ctx.reply('✅ Boas-vindas atualizado.');
-});
-
-bot.command('setwelcomefooter', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setwelcomefooter\s*/i, '').trim();
-    botConfig.welcomeFooter = fixNewlines(raw); saveConfig();
-    await ctx.reply('✅ Rodapé do boas-vindas atualizado.');
-});
-
-bot.command('setbuybutton', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setbuybutton\s*/i, '').trim();
-    botConfig.buyButtonText = raw; saveConfig();
-    await ctx.reply('✅ Botão Comprar atualizado.');
-});
-
-bot.command('setprofilebutton', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setprofilebutton\s*/i, '').trim();
-    botConfig.profileButtonText = raw; saveConfig();
-    await ctx.reply('✅ Botão Perfil atualizado.');
-});
-
-bot.command('setbuytext', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setbuytext\s*/i, '').trim();
-    botConfig.buyMenuText = fixNewlines(raw); saveConfig();
-    await ctx.reply('✅ Texto da tela Comprar atualizado.');
-});
-
-bot.command('setservicesbutton', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setservicesbutton\s*/i, '').trim();
-    botConfig.servicesButtonText = raw; saveConfig();
-    await ctx.reply('✅ Botão Ver Serviços atualizado.');
 });
 
 bot.command('setservices', async (ctx) => {
@@ -928,9 +1028,7 @@ bot.command('setservices', async (ctx) => {
         const parts = line.split('|').map(s => s.trim());
         if (parts.length >= 4) {
             newServices.push({
-                id: parts[0],
-                title: parts[1],
-                description: parts[2],
+                id: parts[0], title: parts[1], description: parts[2],
                 price: parseFloat(parts[3].replace(',', '.')) || 0
             });
         }
@@ -940,30 +1038,15 @@ bot.command('setservices', async (ctx) => {
     await ctx.reply(`✅ Serviços atualizados (${newServices.length}).`);
 });
 
-bot.command('setconfirm', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setconfirm\s*/i, '').trim();
-    botConfig.confirmText = fixNewlines(raw); saveConfig();
-    await ctx.reply('✅ Confirmação atualizada.');
-});
-
-bot.command('setprofiletext', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    const raw = ctx.message.text.replace(/^\/setprofiletext\s*/i, '').trim();
-    botConfig.profileText = fixNewlines(raw); saveConfig();
-    await ctx.reply('✅ Perfil atualizado.');
-});
-
 bot.command('config', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     let txt = `⚙️ *Configurações*\n\n`;
     txt += `*Grupo JID:* \`${botConfig.groupJid || '(vazio)'}\`\n`;
     txt += `*Canal JID:* \`${botConfig.channelJid || '(vazio)'}\`\n`;
     txt += `*Link Grupo:* ${botConfig.groupLink}\n`;
-    txt += `*Link Canal:* ${botConfig.channelLink}\n\n`;
-    txt += `*Botões Bloqueio:* ${botConfig.channelButtonText} | ${botConfig.groupButtonText}\n`;
-    txt += `*Botões Welcome:* ${botConfig.buyButtonText} | ${botConfig.profileButtonText}\n`;
-    txt += `*Serviços:* ${botConfig.services.length}`;
+    txt += `*Link Canal:* ${botConfig.channelLink}\n`;
+    txt += `*Mercado Pago:* ${botConfig.mercadoPagoAccessToken ? '✅ configurado' : '❌ não configurado'}\n`;
+    txt += `*Webhook MP:* ${botConfig.mpWebhookUrl || '(não definido)'}\n`;
     await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
 });
 
@@ -989,17 +1072,6 @@ bot.command('testwelcome', async (ctx) => {
     await ctx.reply('✅ Boas-vindas enviado!');
 });
 
-bot.command('test', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    if (!isConnected) return ctx.reply('❌ WhatsApp não conectado.');
-    const target = TEST_NUMBER || (sock.user?.id?.split(':')[0] || '').replace(/\D/g, '');
-    if (!target) return ctx.reply('❌ Configure TEST_NUMBER no Render.');
-    const jid = `${target}@s.whatsapp.net`;
-    const user = findOrCreateUser(jid);
-    await handleEntry(jid, user);
-    await ctx.reply('✅ Fluxo de verificação disparado!');
-});
-
 bot.on('text', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const state = userState[ctx.from.id];
@@ -1013,10 +1085,27 @@ bot.on('text', async (ctx) => {
     }
 });
 
-// ---- EXPRESS ----
+// ---- EXPRESS + WEBHOOK ----
 const app = express();
+app.use(express.json());
+
 app.get('/', (req, res) => res.send(`Bot rodando. Conectado: ${isConnected}`));
 app.get('/health', (req, res) => res.status(200).send('OK'));
+
+app.post('/webhook/mercadopago', async (req, res) => {
+    try {
+        const paymentId = req.body?.data?.id || req.query?.['data.id'] || req.body?.id;
+        if (paymentId) {
+            console.log(`[MP-WEBHOOK] Notificação recebida para pagamento ${paymentId}`);
+            await checkPaymentStatus(paymentId);
+        }
+        res.sendStatus(200);
+    } catch (e) {
+        console.error('[MP-WEBHOOK] Erro:', e.message);
+        res.sendStatus(200);
+    }
+});
+
 app.listen(PORT, () => console.log(`Servidor na porta ${PORT}`));
 
 // ---- INICIALIZAÇÃO ----
