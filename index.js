@@ -142,7 +142,7 @@ function getOrCreateUser(jidOrNumber) {
         db.users[key] = {
             number: key,
             jid: key.includes('@') ? jidOrNumber : `${key}@s.whatsapp.net`,
-            balance: 1.00, // igual ao print (R$ 1,00 inicial) — pode alterar no painel
+            balance: 1.00,
             id: 'USR' + Math.floor(1000 + Math.random() * 9000),
             createdAt: Date.now()
         };
@@ -162,7 +162,7 @@ let reconnectTimer = null;
 let paymentTimer = null;
 let lastPairingAttempt = 0;
 const PAIRING_COOLDOWN_MS = 10 * 60 * 1000;
-const adminState = {}; // chatId -> { action, meta }
+const adminState = {};
 
 bot.catch((err, ctx) => console.error('[TG-ERR]', err?.message || err));
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e?.message || e));
@@ -242,7 +242,7 @@ function extractButtonId(msg) {
     return null;
 }
 
-// ---- FLUXO WHATSAPP (IGUAL AOS PRINTS) ----
+// ---- FLUXO WHATSAPP ----
 async function sendMainWelcome(jid, user, quoted = null) {
     const c = db.config;
     const text = c.welcomeText
@@ -286,7 +286,6 @@ async function sendCustomPixGuide(jid, user, quotedMsg = null, editKey = null) {
     const c = db.config;
     const text = c.pixCustomGuideText;
 
-    // Se recebeu uma mensagem pra citar (igual print 3/4) e/ou uma chave pra editar (igual "Editada 20:08")
     if (editKey) {
         try {
             await sock.sendMessage(jid, { text, edit: editKey });
@@ -296,7 +295,6 @@ async function sendCustomPixGuide(jid, user, quotedMsg = null, editKey = null) {
 
     if (quotedMsg) {
         const sent = await sock.sendMessage(jid, { text }, { quoted: quotedMsg });
-        // Também tenta editar logo em seguida para aparecer "Editada" como no print
         try {
             await sock.sendMessage(jid, { text, edit: sent.key });
         } catch (e) {}
@@ -383,7 +381,6 @@ async function startPixFlow(jid, user, amount, quotedMsg = null) {
 
     const charge = await createPixCharge(amount);
 
-    // Salva pendência no banco
     db.pendingPayments[charge.paymentId] = {
         paymentId: charge.paymentId,
         number: user.number,
@@ -396,28 +393,20 @@ async function startPixFlow(jid, user, amount, quotedMsg = null) {
     };
     saveDB();
 
-    // Monta texto dos detalhes (igual print 7)
     const detailsText = c.pixDetailsText
         .replace(/{txid}/g, charge.txid)
         .replace(/{amount}/g, fmtMoney(charge.amount))
         .replace(/{expiry}/g, formatExpiry(charge.expiresAt))
         .replace(/{balance}/g, fmtMoney(user.balance));
 
-    // EDITA a mensagem "Gerando PIX..." para os detalhes (aparece "Editada")
     try {
         await sock.sendMessage(jid, { text: detailsText, edit: loadingKey });
     } catch (e) {
         await sock.sendMessage(jid, { text: detailsText });
     }
 
-    // Gera imagem do QR Code e envia
     try {
         const qrBuffer = await QRCode.toBuffer(charge.qrCode, { width: 600, margin: 2 });
-        const caption = c.pixDetailsText
-            .replace(/{txid}/g, charge.txid)
-            .replace(/{amount}/g, fmtMoney(charge.amount))
-            .replace(/{expiry}/g, formatExpiry(charge.expiresAt));
-
         await sock.sendMessage(jid, {
             image: qrBuffer,
             caption: `💰 *ADICIONAR SALDO COM PIX AUTOMÁTICO* 💎\n\nEscaneie o QR Code acima ou utilize o código PIX enviado abaixo.\n\n🆔 *ID da Compra:* ${charge.txid}\n💰 *Valor:* R$ ${fmtMoney(charge.amount)}\n📅 *Vencimento:* ${formatExpiry(charge.expiresAt)}`
@@ -426,7 +415,6 @@ async function startPixFlow(jid, user, amount, quotedMsg = null) {
         console.error('[QR] Erro ao gerar imagem QR:', e.message);
     }
 
-    // Envia o Copia e Cola (igual print final)
     await sock.sendMessage(jid, {
         text: `🔑 *Código PIX Copia e Cola:*\n\n\`${charge.qrCode}\``
     });
@@ -452,7 +440,6 @@ async function approvePayment(paymentId) {
     return true;
 }
 
-// ---- POLLING MERCADO PAGO ----
 function startPaymentPolling() {
     if (paymentTimer) clearInterval(paymentTimer);
     paymentTimer = setInterval(async () => {
@@ -486,12 +473,10 @@ async function handleIncomingMessage(msg) {
     const jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us') || msg.key.fromMe) return;
 
-    // Número real (evita LID quando senderPn está disponível)
     const realNumber = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(jid);
     const user = getOrCreateUser(realNumber);
     user.jid = jid;
 
-    // 1. Clique em botão
     const btnId = extractButtonId(msg);
     if (btnId) {
         if (btnId === 'btn_add_balance') {
@@ -534,7 +519,6 @@ async function handleIncomingMessage(msg) {
         return;
     }
 
-    // 2. Texto
     const content = normalizeMessageContent(msg.message);
     if (!content) return;
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
@@ -546,7 +530,6 @@ async function handleIncomingMessage(msg) {
         return;
     }
 
-    // Comando /pix 8
     const pixMatch = lower.match(/^\/?pix\s+([\d.,]+)$/i);
     if (pixMatch) {
         const amount = parseFloat(pixMatch[1].replace(',', '.'));
@@ -662,7 +645,7 @@ async function connectToWhatsApp(phoneNumber = null) {
     }
 }
 
-// ---- PAINEL ADMINISTRATIVO TELEGRAM (TUDO POR BOTÕES) ----
+// ---- PAINEL ADMINISTRATIVO TELEGRAM ----
 function mainPanelKeyboard() {
     return Markup.inlineKeyboard([
         [Markup.button.callback('🎨 Textos e Mensagens', 'panel_texts'), Markup.button.callback('🔘 Editar Botões', 'panel_buttons')],
@@ -854,13 +837,13 @@ bot.action('set_user_balance', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     adminState[ctx.from.id] = { action: 'set_user_balance' };
     await ctx.answerCbQuery();
-    await ctx.reply('💰 Envie no formato: `5544999999999 | 50,00` (número | novo saldo)', { parse_mode: 'Markdown', reply_markup: { force_reply: true } });
+    await ctx.reply('💰 Envie no formato: 5544999999999 | 50,00 (número | novo saldo)', { reply_markup: { force_reply: true } });
 });
 
 bot.action('panel_test', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     await ctx.editMessageText(
-        `🧪 *TESTAR FLUXO NO WHATSAPP*\n\nOs testes vão para o seu próprio número conectado (ou `TEST_NUMBER`).`,
+        '🧪 *TESTAR FLUXO NO WHATSAPP*\n\nOs testes vão para o seu próprio número conectado (ou TEST_NUMBER).',
         {
             parse_mode: 'Markdown',
             ...Markup.inlineKeyboard([
@@ -937,7 +920,6 @@ bot.action('panel_pair', async (ctx) => {
     await ctx.reply('📱 Envie o número com DDI (apenas dígitos) para gerar o código de 8 dígitos:', { reply_markup: { force_reply: true } });
 });
 
-// Respostas de texto do Admin (ForceReply)
 bot.on('text', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const state = adminState[ctx.from.id];
