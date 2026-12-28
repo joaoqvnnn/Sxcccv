@@ -1,7 +1,7 @@
 {
   "name": "whatsapp-sales-bot",
-  "version": "2.0.0",
-  "description": "Bot de vendas com bloqueio de canal/grupo, boas-vindas e listas interativas via WhatsApp e painel no Telegram",
+  "version": "2.1.0",
+  "description": "Bot de vendas com bloqueio automático Canal/Grupo, boas-vindas e listas interativas via WhatsApp e painel no Telegram",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
