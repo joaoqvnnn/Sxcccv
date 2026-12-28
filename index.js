@@ -27,6 +27,7 @@ const CONFIG_FILE = 'bot_config.json';
 
 let lastPairingAttempt = 0;
 const PAIRING_COOLDOWN_MS = 10 * 60 * 1000;
+let listBusy = false;
 
 let botConfig = {
     lockMessage:
@@ -56,10 +57,9 @@ let botConfig = {
     confirmText:
         '✅ *PEDIDO CONFIRMADO!*\n\n🎯 Produto: {product}\n💰 Valor: R$ {price}\n⏳ Status: Processando acesso...\n\n📩 Em instantes enviaremos os dados de ativação aqui no chat.',
 
-    // Mercado Pago
     mercadoPagoAccessToken: '',
     mpPayerEmail: 'cliente@email.com',
-    mpWebhookUrl: '', // opcional: https://seu-app.onrender.com/webhook/mercadopago
+    mpWebhookUrl: '',
 
     services: [
         { id: 'netflix', title: '🎬 Netflix Premium 4K', description: '4 telas + Ultra HD + Garantia', price: 19.90 },
@@ -79,11 +79,20 @@ function fixNewlines(text) {
     return String(text || '').replace(/\\n/g, '\n');
 }
 
+function withTimeout(promise, ms, label = 'timeout') {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} excedeu ${ms}ms`)), ms);
+        Promise.resolve(promise).then(
+            val => { clearTimeout(timer); resolve(val); },
+            err => { clearTimeout(timer); reject(err); }
+        );
+    });
+}
+
 // ---- IDENTIDADES ----
 function cleanJid(raw) {
     const s = String(raw || '').trim().toLowerCase();
-    if (!s) return '';
-    if (!s.includes('@')) return '';
+    if (!s || !s.includes('@')) return '';
     const [local, server] = s.split('@');
     return `${local.split(':')[0]}@${server}`;
 }
@@ -168,7 +177,7 @@ function findUserByParticipant(p) {
 }
 
 // ---- ESTADO GLOBAL ----
-const bot = new Telegraf(TELEGRAM_BOT_TOKEN);
+const bot = new Telegraf(TELEGRAM_BOT_TOKEN, { handlerTimeout: 15000 });
 let sock = null;
 let isConnected = false;
 let connGeneration = 0;
@@ -178,6 +187,10 @@ let reconnectTimer = null;
 let autoVerifyTimer = null;
 let recheckTimer = null;
 const userState = {};
+
+bot.catch((err, ctx) => {
+    console.error(`[TELEGRAM-ERROR] update ${ctx?.update?.update_id}:`, err?.message || err);
+});
 
 process.on('uncaughtException', (err) => console.error('[uncaughtException]', err?.message || err));
 process.on('unhandledRejection', (reason) => console.error('[unhandledRejection]', reason?.message || reason));
@@ -269,8 +282,8 @@ async function getGroupParticipants(groupJid, force = false) {
     const cached = metadataCache[groupJid];
     if (!force && cached && Date.now() - cached.timestamp < 3000) return cached.participants;
     try {
-        const meta = await sock.groupMetadata(groupJid);
-        const participants = meta.participants || [];
+        const meta = await withTimeout(sock.groupMetadata(groupJid), 8000, 'groupMetadata');
+        const participants = meta?.participants || [];
         metadataCache[groupJid] = { timestamp: Date.now(), participants };
         return participants;
     } catch (e) {
@@ -298,11 +311,13 @@ async function checkMembership(user, force = false) {
 
     let inChannel = true;
     if (hasChannel) {
-        if (botConfig.channelJid.endsWith('@g.us')) inChannel = await isUserInGroup(botConfig.channelJid, user, force);
-        else if (botConfig.channelJid.endsWith('@newsletter')) {
+        if (botConfig.channelJid.endsWith('@g.us')) {
+            inChannel = await isUserInGroup(botConfig.channelJid, user, force);
+        } else if (botConfig.channelJid.endsWith('@newsletter')) {
             inChannel = true;
-            console.warn('[VERIFY] channelJid é @newsletter: não é possível verificar seguidores/saída automaticamente.');
-        } else inChannel = false;
+        } else {
+            inChannel = false;
+        }
     }
 
     return { inGroup, inChannel, ok: inGroup && inChannel };
@@ -412,21 +427,26 @@ async function mpCreatePix(amount, description, externalReference, payerEmail) {
     };
     if (botConfig.mpWebhookUrl) body.notification_url = botConfig.mpWebhookUrl;
 
-    const res = await axios.post('https://api.mercadopago.com/v1/payments', body, {
-        headers: {
-            ...getMpHeaders(),
-            'X-Idempotency-Key': crypto.randomUUID()
-        },
-        timeout: 20000
-    });
+    const res = await withTimeout(
+        axios.post('https://api.mercadopago.com/v1/payments', body, {
+            headers: { ...getMpHeaders(), 'X-Idempotency-Key': crypto.randomUUID() },
+            timeout: 15000
+        }),
+        16000,
+        'mpCreatePix'
+    );
     return res.data;
 }
 
 async function mpGetPayment(paymentId) {
-    const res = await axios.get(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-        headers: getMpHeaders(),
-        timeout: 15000
-    });
+    const res = await withTimeout(
+        axios.get(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
+            headers: getMpHeaders(),
+            timeout: 12000
+        }),
+        13000,
+        'mpGetPayment'
+    );
     return res.data;
 }
 
@@ -446,10 +466,7 @@ async function sendPixToUser(jid, user, service, payment) {
     if (qrBase64) {
         const cleanBase64 = qrBase64.replace(/^data:image\/\w+;base64,/, '');
         try {
-            await sock.sendMessage(jid, {
-                image: Buffer.from(cleanBase64, 'base64'),
-                caption
-            });
+            await sock.sendMessage(jid, { image: Buffer.from(cleanBase64, 'base64'), caption });
         } catch (e) {
             await sock.sendMessage(jid, { text: caption });
         }
@@ -457,15 +474,8 @@ async function sendPixToUser(jid, user, service, payment) {
         await sock.sendMessage(jid, { text: caption });
     }
 
-    if (qrCode) {
-        await sock.sendMessage(jid, {
-            text: `📋 *Copia e Cola PIX:*\n\n${qrCode}`
-        });
-    }
-
-    if (ticketUrl) {
-        await sock.sendMessage(jid, { text: `🔗 Link do pagamento:\n${ticketUrl}` });
-    }
+    if (qrCode) await sock.sendMessage(jid, { text: `📋 *Copia e Cola PIX:*\n\n${qrCode}` });
+    if (ticketUrl) await sock.sendMessage(jid, { text: `🔗 Link do pagamento:\n${ticketUrl}` });
 }
 
 async function startPixForService(jid, user, service) {
@@ -499,12 +509,11 @@ async function onPaymentApproved(paymentId) {
     const info = pendingPayments[paymentId];
     if (!info) return;
     delete pendingPayments[paymentId];
-    const user = users[info.userId] || findOrCreateUser(info.jid);
     await sendConfirmation(info.jid, info.service);
     await sock.sendMessage(info.jid, {
         text: `✅ *Pagamento aprovado!*\n\n🎯 ${info.service.title}\n💰 R$ ${Number(info.amount).toFixed(2).replace('.', ',')}\n\nSeu acesso foi liberado. Obrigado!`
     });
-    console.log(`[MP] Pagamento aprovado: ${paymentId} para ${info.userId}`);
+    console.log(`[MP] Pagamento aprovado: ${paymentId}`);
 }
 
 async function checkPaymentStatus(paymentId) {
@@ -536,7 +545,7 @@ function startPaymentPolling() {
             const info = pendingPayments[paymentId];
             if (!info) continue;
             info.attempts++;
-            if (info.attempts > 90) { // ~15 minutos
+            if (info.attempts > 90) {
                 delete pendingPayments[paymentId];
                 await sock.sendMessage(info.jid, { text: `⏰ O PIX ${paymentId} expirou. Gere um novo pagamento.` });
                 continue;
@@ -546,18 +555,20 @@ function startPaymentPolling() {
     }, 10000);
 }
 
-// ---- CANAIS (NEWSLETTERS) ----
+// ---- CANAIS ----
 async function listSubscribedChannels() {
     try {
         if (typeof sock.newsletterFetchAllParticipating === 'function') {
-            const res = await sock.newsletterFetchAllParticipating();
-            return Object.values(res || {}).map(n => ({
-                id: n.id || '',
-                name: n.name || n.subject || ''
-            }));
+            const res = await withTimeout(sock.newsletterFetchAllParticipating(), 6000, 'newsletterFetchAllParticipating');
+            if (res && typeof res === 'object') {
+                return Object.values(res).map(n => ({
+                    id: n.id || '',
+                    name: n.name || n.subject || ''
+                }));
+            }
         }
         if (typeof sock.newsletterSubscribed === 'function') {
-            const res = await sock.newsletterSubscribed();
+            const res = await withTimeout(sock.newsletterSubscribed(), 6000, 'newsletterSubscribed');
             const arr = Array.isArray(res) ? res : Object.values(res || {});
             return arr.map(n => ({ id: n.id || '', name: n.name || '' }));
         }
@@ -572,7 +583,7 @@ async function resolveChannelJidFromLink(link) {
         if (typeof sock.newsletterMetadata !== 'function') return null;
         const match = String(link).match(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/i);
         const code = match ? match[1] : String(link).trim();
-        const meta = await sock.newsletterMetadata('invite', code);
+        const meta = await withTimeout(sock.newsletterMetadata('invite', code), 8000, 'newsletterMetadata');
         return meta?.id || null;
     } catch (e) {
         console.warn('[CHANNELS] Erro ao resolver JID pelo link:', e.message);
@@ -582,7 +593,6 @@ async function resolveChannelJidFromLink(link) {
 
 // ---- FLUXO DE ENTRADA ----
 async function handleEntry(jid, user) {
-    console.log(`[ENTRY] ${user.idKey} -> checkMembership`);
     const status = await checkMembership(user, true);
     if (!status.ok) {
         const pending = pendingLocks[user.idKey];
@@ -592,7 +602,7 @@ async function handleEntry(jid, user) {
     await unlockAndWelcome(jid, user);
 }
 
-// ---- EXTRAIR RESPOSTA INTERATIVA ----
+// ---- RESPOSTAS INTERATIVAS ----
 function extractInteractiveResponse(msg) {
     let m = msg.message;
     if (!m) return null;
@@ -613,16 +623,12 @@ function extractInteractiveResponse(msg) {
     return null;
 }
 
-// ---- RESPOSTAS DE BOTÕES / LISTAS ----
 async function handleInteractiveReply(msg, jid, user) {
     const response = extractInteractiveResponse(msg);
     if (!response) return false;
 
     const status = await checkMembership(user, true);
-    if (!status.ok) {
-        await sendLockMessage(jid, user);
-        return true;
-    }
+    if (!status.ok) { await sendLockMessage(jid, user); return true; }
 
     if (response.type === 'template') {
         if (response.id === 'menu_buy') { await sendBuyMenu(jid, user); return true; }
@@ -635,11 +641,8 @@ async function handleInteractiveReply(msg, jid, user) {
             const serviceId = selectedId.replace('buy_', '');
             const service = botConfig.services.find(s => s.id === serviceId);
             if (!service) return true;
-            if (botConfig.mercadoPagoAccessToken) {
-                await startPixForService(jid, user, service);
-            } else {
-                await sendConfirmation(jid, service);
-            }
+            if (botConfig.mercadoPagoAccessToken) await startPixForService(jid, user, service);
+            else await sendConfirmation(jid, service);
             return true;
         }
     }
@@ -672,21 +675,18 @@ async function handleTextMessage(msg, jid, user) {
 // ---- SAÍDA/ENTRADA EM GRUPO ----
 async function handleGroupParticipantsUpdate(update) {
     const { id: groupJid, participants, action } = update;
-    console.log(`[GROUP-UPDATE] action=${action} groupJid=${groupJid} participants=${(participants || []).map(p => typeof p === 'string' ? p : p.id).join(', ')}`);
+    console.log(`[GROUP-UPDATE] action=${action} groupJid=${groupJid}`);
     delete metadataCache[groupJid];
-    const isTrackedGroup = groupJid === botConfig.groupJid || groupJid === botConfig.channelJid;
-    if (!isTrackedGroup) return;
+    const isTracked = groupJid === botConfig.groupJid || groupJid === botConfig.channelJid;
+    if (!isTracked) return;
 
     for (const p of participants || []) {
         const user = findUserByParticipant(p);
-        if (action === 'add') {
-            if (!user) continue;
+        if (action === 'add' && user) {
             const status = await checkMembership(user, true);
             if (status.ok) await unlockAndWelcome(user.jid, user);
         }
-        if (action === 'remove') {
-            if (!user) continue;
-            console.log(`[AUTO-REVOKE] ${user.idKey} saiu de ${groupJid}`);
+        if (action === 'remove' && user) {
             delete verifiedUsers[user.idKey];
             await deletePreviousLock(user);
             await sendLockMessage(user.jid, user);
@@ -769,17 +769,15 @@ async function connectToWhatsApp(phoneNumber = null) {
                 if (!msg.message) continue;
                 const jid = msg.key.remoteJid;
                 if (!jid) continue;
-
                 const content = normalizeMessageContent(msg.message);
                 const textPreview = content?.conversation || content?.extendedTextMessage?.text || '';
 
                 if (jid.endsWith('@g.us')) {
-                    console.log(`[DEBUG-GROUP-MSG] groupJid=${jid} | autor=${msg.key.participant || ''} | fromMe=${!!msg.key.fromMe} | texto=${String(textPreview).slice(0, 50)}`);
+                    console.log(`[DEBUG-GROUP-MSG] groupJid=${jid} | autor=${msg.key.participant || ''} | texto=${String(textPreview).slice(0, 50)}`);
                     continue;
                 }
                 if (jid === 'status@broadcast' || msg.key.fromMe) continue;
 
-                console.log(`[DEBUG-DM] remoteJid=${jid} | senderPn=${msg.key.senderPn || ''}`);
                 const user = findOrCreateUser(jid, msg.key);
                 try {
                     const handled = await handleInteractiveReply(msg, jid, user);
@@ -819,14 +817,6 @@ async function connectToWhatsApp(phoneNumber = null) {
                 startBackgroundChecks();
                 startPaymentPolling();
                 await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups ou /listchannels.`);
-                try {
-                    const groups = await sock.groupFetchAllParticipating();
-                    for (const g of Object.values(groups)) console.log(`[DEBUG-GRUPO] JID=${g.id} | Nome=${g.subject}`);
-                } catch (e) {}
-                try {
-                    const channels = await listSubscribedChannels();
-                    for (const c of channels) console.log(`[DEBUG-CANAL] JID=${c.id} | Nome=${c.name}`);
-                } catch (e) {}
             }
 
             if (connection === 'close') {
@@ -895,9 +885,11 @@ bot.command('status', async (ctx) => {
 bot.command('listgroups', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (!isConnected || !sock) return ctx.reply('❌ WhatsApp não conectado.');
+    if (listBusy) return ctx.reply('⏳ Já existe uma listagem em andamento. Aguarde...');
+    listBusy = true;
     try {
-        const groups = await sock.groupFetchAllParticipating();
-        const list = Object.values(groups);
+        const groups = await withTimeout(sock.groupFetchAllParticipating(), 8000, 'groupFetchAllParticipating');
+        const list = Object.values(groups || {});
         if (!list.length) return ctx.reply('Nenhum grupo encontrado. Entre com a conta conectada em um grupo primeiro.');
         let txt = `📋 *Grupos (${list.length})*\n\n`;
         for (const g of list) {
@@ -909,18 +901,24 @@ bot.command('listgroups', async (ctx) => {
         else {
             for (let i = 0; i < txt.length; i += 3800) await ctx.reply(txt.slice(i, i + 3800), { parse_mode: 'Markdown' });
         }
-    } catch (e) { await ctx.reply(`❌ Erro ao listar grupos: ${e.message}`); }
+    } catch (e) {
+        await ctx.reply(`❌ Erro ao listar grupos: ${e.message}`);
+    } finally {
+        listBusy = false;
+    }
 });
 
 bot.command('listchannels', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (!isConnected || !sock) return ctx.reply('❌ WhatsApp não conectado.');
+    if (listBusy) return ctx.reply('⏳ Já existe uma listagem em andamento. Aguarde...');
+    listBusy = true;
     try {
         const channels = await listSubscribedChannels();
         if (!channels.length) {
-            let txt = `📢 *Canais*\n\nO Baileys não retornou a lista de canais seguidos nesta versão.\n\n`;
+            let txt = `📢 *Canais*\n\nNão foi possível listar canais automaticamente nesta versão do WhatsApp/Baileys.\n\n`;
             if (botConfig.channelJid) txt += `Canal configurado:\n\`${botConfig.channelJid}\`\nLink: ${botConfig.channelLink}\n\n`;
-            txt += `Para descobrir o ID de um canal, use:\n/setchannel https://whatsapp.com/channel/SEU_CODIGO`;
+            txt += `Para configurar um canal pelo link, use:\n/setchannel https://whatsapp.com/channel/SEU_CODIGO`;
             return ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
         }
         let txt = `📢 *Canais (${channels.length})*\n\n`;
@@ -930,7 +928,11 @@ bot.command('listchannels', async (ctx) => {
         }
         txt += `Use:\n/setchanneljid 120363...@newsletter`;
         await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
-    } catch (e) { await ctx.reply(`❌ Erro ao listar canais: ${e.message}`); }
+    } catch (e) {
+        await ctx.reply(`❌ Erro ao listar canais: ${e.message}`);
+    } finally {
+        listBusy = false;
+    }
 });
 
 bot.command('setchannel', async (ctx) => {
@@ -942,7 +944,7 @@ bot.command('setchannel', async (ctx) => {
     if (jid) botConfig.channelJid = jid;
     saveConfig();
     if (jid) await ctx.reply(`✅ Canal salvo!\nLink: ${raw}\nJID do Canal: \`${jid}\``, { parse_mode: 'Markdown' });
-    else await ctx.reply('✅ Link do Canal salvo, mas não foi possível extrair o JID automaticamente. Use /setchanneljid se souber.');
+    else await ctx.reply('✅ Link do Canal salvo, mas não foi possível extrair o JID automaticamente. Use /setchanneljid.');
 });
 
 bot.command('setchanneljid', async (ctx) => {
@@ -979,10 +981,13 @@ bot.command('mpstatus', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     if (!botConfig.mercadoPagoAccessToken) return ctx.reply('❌ Access Token não configurado. Use /setmp.');
     try {
-        const res = await axios.get('https://api.mercadopago.com/v1/payments/search?limit=1', {
-            headers: getMpHeaders(),
-            timeout: 15000
-        });
+        const res = await withTimeout(
+            axios.get('https://api.mercadopago.com/v1/payments/search?limit=1', {
+                headers: getMpHeaders(), timeout: 12000
+            }),
+            13000,
+            'mpstatus'
+        );
         await ctx.reply(`✅ Mercado Pago conectado!\nStatus HTTP: ${res.status}`);
     } catch (e) {
         await ctx.reply(`❌ Falha ao conectar no Mercado Pago:\n${e.response?.data?.message || e.message}`);
