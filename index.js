@@ -314,6 +314,7 @@ async function checkMembership(user, force = false) {
         if (botConfig.channelJid.endsWith('@g.us')) {
             inChannel = await isUserInGroup(botConfig.channelJid, user, force);
         } else if (botConfig.channelJid.endsWith('@newsletter')) {
+            // Não é possível verificar seguidores de @newsletter; assume true
             inChannel = true;
         } else {
             inChannel = false;
@@ -555,36 +556,64 @@ function startPaymentPolling() {
     }, 10000);
 }
 
-// ---- CANAIS ----
-async function listSubscribedChannels() {
-    try {
-        if (typeof sock.newsletterFetchAllParticipating === 'function') {
-            const res = await withTimeout(sock.newsletterFetchAllParticipating(), 6000, 'newsletterFetchAllParticipating');
-            if (res && typeof res === 'object') {
-                return Object.values(res).map(n => ({
-                    id: n.id || '',
-                    name: n.name || n.subject || ''
-                }));
-            }
-        }
-        if (typeof sock.newsletterSubscribed === 'function') {
-            const res = await withTimeout(sock.newsletterSubscribed(), 6000, 'newsletterSubscribed');
-            const arr = Array.isArray(res) ? res : Object.values(res || {});
-            return arr.map(n => ({ id: n.id || '', name: n.name || '' }));
-        }
-    } catch (e) {
-        console.warn('[CHANNELS] Erro ao listar canais:', e.message);
-    }
-    return [];
-}
-
+// ---- RESOLVER CANAL PELO LINK (COM FALLBACK MEX) ----
 async function resolveChannelJidFromLink(link) {
     try {
-        if (typeof sock.newsletterMetadata !== 'function') return null;
         const match = String(link).match(/whatsapp\.com\/channel\/([A-Za-z0-9]+)/i);
         const code = match ? match[1] : String(link).trim();
-        const meta = await withTimeout(sock.newsletterMetadata('invite', code), 8000, 'newsletterMetadata');
-        return meta?.id || null;
+        if (!code) return null;
+
+        // Tentativa 1: newsletterMetadata nativo
+        if (typeof sock.newsletterMetadata === 'function') {
+            try {
+                const meta = await withTimeout(sock.newsletterMetadata('invite', code), 8000, 'newsletterMetadata');
+                if (meta?.id) return meta.id;
+            } catch (e) {
+                console.warn('[CHANNELS] newsletterMetadata falhou:', e.message);
+            }
+        }
+
+        // Tentativa 2: consulta MEX manual (fallback para bug de invite longo)
+        try {
+            const MEX_METADATA_QUERY_ID = '6563316087069532'; // ID usado em consultas de metadata
+            const variables = {
+                fetch_creation_time: true,
+                fetch_full_image: true,
+                fetch_viewer_metadata: true,
+                input: { key: code, type: 'INVITE' }
+            };
+            const result = await withTimeout(
+                sock.query({
+                    tag: 'iq',
+                    attrs: {
+                        id: sock.generateMessageTag(),
+                        type: 'get',
+                        to: '@s.whatsapp.net',
+                        xmlns: 'w:mex'
+                    },
+                    content: [{
+                        tag: 'query',
+                        attrs: { query_id: MEX_METADATA_QUERY_ID },
+                        content: Buffer.from(JSON.stringify({ variables }), 'utf-8')
+                    }]
+                }),
+                10000,
+                'mexQuery'
+            );
+            const child = Array.isArray(result?.content) ? result.content.find(c => c && c.tag === 'result') : null;
+            if (!child || child.content == null) return null;
+            const raw = Buffer.isBuffer(child.content) ? child.content.toString('latin1') : (typeof child.content === 'string' ? child.content : '');
+            if (!raw) return null;
+            try {
+                const res = JSON.parse(raw)?.data?.xwa2_newsletter;
+                if (res?.id) return res.id;
+            } catch (_) {}
+            const m = raw.match(/(120363\d{12})@newsletter/) || raw.match(/(120363\d{12})/);
+            return m ? (m[0].includes('@') ? m[0] : `${m[1]}@newsletter`) : null;
+        } catch (e) {
+            console.warn('[CHANNELS] MEX fallback falhou:', e.message);
+            return null;
+        }
     } catch (e) {
         console.warn('[CHANNELS] Erro ao resolver JID pelo link:', e.message);
         return null;
@@ -816,7 +845,7 @@ async function connectToWhatsApp(phoneNumber = null) {
                 pendingPairNumber = null;
                 startBackgroundChecks();
                 startPaymentPolling();
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups ou /listchannels.`);
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups para ver os JIDs dos grupos.`);
             }
 
             if (connection === 'close') {
@@ -850,10 +879,9 @@ bot.start(async (ctx) => {
         `*Principais comandos:*\n` +
         `/pair - Conectar WhatsApp (8 dígitos)\n` +
         `/listgroups - Listar grupos e JIDs\n` +
-        `/listchannels - Listar canais e JIDs\n` +
-        `/setchannel - Salvar link do Canal (extrai JID)\n` +
+        `/setchannel - Salvar link do Canal (tenta extrair JID)\n` +
+        `/setchanneljid - JID do Canal (manual)\n` +
         `/setgroupjid - JID do Grupo\n` +
-        `/setchanneljid - JID do Canal\n` +
         `/setmp - Salvar Access Token do Mercado Pago\n` +
         `/mpstatus - Testar conexão com Mercado Pago\n` +
         `/testpix - Gerar PIX de teste\n` +
@@ -908,43 +936,20 @@ bot.command('listgroups', async (ctx) => {
     }
 });
 
-bot.command('listchannels', async (ctx) => {
-    if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
-    if (!isConnected || !sock) return ctx.reply('❌ WhatsApp não conectado.');
-    if (listBusy) return ctx.reply('⏳ Já existe uma listagem em andamento. Aguarde...');
-    listBusy = true;
-    try {
-        const channels = await listSubscribedChannels();
-        if (!channels.length) {
-            let txt = `📢 *Canais*\n\nNão foi possível listar canais automaticamente nesta versão do WhatsApp/Baileys.\n\n`;
-            if (botConfig.channelJid) txt += `Canal configurado:\n\`${botConfig.channelJid}\`\nLink: ${botConfig.channelLink}\n\n`;
-            txt += `Para configurar um canal pelo link, use:\n/setchannel https://whatsapp.com/channel/SEU_CODIGO`;
-            return ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
-        }
-        let txt = `📢 *Canais (${channels.length})*\n\n`;
-        for (const c of channels) {
-            console.log(`[CANAL] JID=${c.id} | Nome=${c.name}`);
-            txt += `*${c.name || 'Sem nome'}*\n\`${c.id}\`\n\n`;
-        }
-        txt += `Use:\n/setchanneljid 120363...@newsletter`;
-        await ctx.reply(txt, { parse_mode: 'Markdown', disable_web_page_preview: true });
-    } catch (e) {
-        await ctx.reply(`❌ Erro ao listar canais: ${e.message}`);
-    } finally {
-        listBusy = false;
-    }
-});
-
 bot.command('setchannel', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const raw = ctx.message.text.replace(/^\/setchannel\s*/i, '').trim();
     if (!raw) return ctx.reply('Use: /setchannel https://whatsapp.com/channel/...');
     botConfig.channelLink = raw;
     const jid = await resolveChannelJidFromLink(raw);
-    if (jid) botConfig.channelJid = jid;
-    saveConfig();
-    if (jid) await ctx.reply(`✅ Canal salvo!\nLink: ${raw}\nJID do Canal: \`${jid}\``, { parse_mode: 'Markdown' });
-    else await ctx.reply('✅ Link do Canal salvo, mas não foi possível extrair o JID automaticamente. Use /setchanneljid.');
+    if (jid) {
+        botConfig.channelJid = jid;
+        saveConfig();
+        await ctx.reply(`✅ Canal salvo!\nLink: ${raw}\nJID do Canal: \`${jid}\``, { parse_mode: 'Markdown' });
+    } else {
+        saveConfig();
+        await ctx.reply('⚠️ Link salvo, mas não foi possível extrair o JID automaticamente.\n\nUse `/setchanneljid SEU_JID@newsletter` manualmente.', { parse_mode: 'Markdown' });
+    }
 });
 
 bot.command('setchanneljid', async (ctx) => {
