@@ -133,8 +133,8 @@ function intersects(a, b) {
 
 // ---- USUÁRIOS E ESTADOS ----
 const users = {};
-const pendingLocks = {}; // idKey -> { jid, key, timestamp }
-const verifiedUsers = {}; // idKey -> { jid, verifiedAt }
+const pendingLocks = {};
+const verifiedUsers = {};
 const pendingPayments = {};
 let metadataCache = {};
 let paymentPollTimer = null;
@@ -223,7 +223,7 @@ async function startPairing(phoneNumber) {
     await connectToWhatsApp(pendingPairNumber);
 }
 
-// ---- BOTÕES INTERATIVOS ----
+// ---- BOTÕES INTERATIVOS COM v="9" ----
 function getBizNode() {
     return {
         tag: 'biz',
@@ -261,7 +261,6 @@ function buildInteractiveMessage({ title, body, footer, buttons }) {
 async function sendInteractiveButtons(jid, { title, body, footer, buttons }) {
     const interactiveMessage = buildInteractiveMessage({ title, body, footer, buttons });
 
-    // Tenta enviar como interactiveMessage direto (mais fácil de editar depois)
     try {
         const msg = generateWAMessageFromContent(jid, { interactiveMessage }, { userJid: sock.user.id });
         if (msg.message?.interactiveMessage) msg.message.interactiveMessage.messageVersion = 1;
@@ -327,7 +326,6 @@ async function checkMembership(user, force = false) {
         if (botConfig.channelJid.endsWith('@g.us')) {
             inChannel = await isUserInGroup(botConfig.channelJid, user, force);
         } else if (botConfig.channelJid.endsWith('@newsletter')) {
-            // WhatsApp não expõe seguidores de @newsletter; assume true
             inChannel = true;
         } else {
             inChannel = false;
@@ -355,7 +353,7 @@ async function sendLockMessage(jid, user) {
     return sent.key;
 }
 
-// EDITA a mensagem de bloqueio para o boas-vindas (NÃO apaga)
+// EDITA a mensagem de bloqueio para o boas-vindas (com fallbacks)
 async function editLockMessageToWelcome(jid, user, originalKey) {
     if (!originalKey || !isConnected || !sock) return false;
 
@@ -375,7 +373,7 @@ async function editLockMessageToWelcome(jid, user, originalKey) {
 
     const editType = proto.Message.ProtocolMessage.Type?.MESSAGE_EDIT || 14;
 
-    // Estratégia 1: editar mantendo interactiveMessage
+    // Estratégia 1: editar como interactiveMessage via protocolMessage
     try {
         const editMsg = generateWAMessageFromContent(jid, {
             protocolMessage: {
@@ -397,13 +395,23 @@ async function editLockMessageToWelcome(jid, user, originalKey) {
         console.warn('[EDIT-LOCK] Falha ao editar interactive:', e.message);
     }
 
-    // Estratégia 2: editar como texto simples
+    // Estratégia 2: editar apenas o TEXTO da mensagem (mantém o balão)
     try {
         await sock.sendMessage(jid, { text, edit: originalKey });
-        console.log(`[EDIT-LOCK] Editado para boas-vindas (texto) para ${user.idKey}`);
+        console.log(`[EDIT-LOCK] Editado para texto simples para ${user.idKey}`);
+        // Depois de editar o texto, envia os botões de boas-vindas como nova mensagem
+        await sendWelcome(jid, user);
         return true;
     } catch (e) {
         console.warn('[EDIT-LOCK] Falha ao editar texto:', e.message);
+    }
+
+    // Estratégia 3: fallback - envia boas-vindas como nova mensagem (texto + links)
+    try {
+        await sendWelcome(jid, user);
+        return true;
+    } catch (e) {
+        console.warn('[EDIT-LOCK] Falha no fallback de envio:', e.message);
     }
 
     return false;
@@ -417,7 +425,6 @@ async function unlockAndWelcome(jid, user) {
         edited = await editLockMessageToWelcome(jid, user, pending.key);
     }
 
-    // Se não havia mensagem de bloqueio pendente ou se a edição falhou, envia boas-vindas normal
     if (!edited) {
         await sendWelcome(jid, user);
     }
@@ -626,7 +633,7 @@ function startPaymentPolling() {
     }, 10000);
 }
 
-// ---- RESOLVER JID DE LINK (GRUPO OU CANAL) ----
+// ---- RESOLVER JID DE LINK ----
 async function resolveGroupJidFromLink(link) {
     try {
         const m = String(link).match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/i);
@@ -822,13 +829,6 @@ async function connectToWhatsApp(phoneNumber = null) {
 
         sock.ev.on('creds.update', saveCreds);
 
-        sock.ev.on('groups.upsert', (groups) => {
-            for (const g of groups) console.log(`[DEBUG-GRUPO-UPSERT] JID=${g.id} | Nome=${g.subject}`);
-        });
-        sock.ev.on('groups.update', (updates) => {
-            for (const g of updates) console.log(`[DEBUG-GRUPO-UPDATE] JID=${g.id} | Nome=${g.subject}`);
-        });
-
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify' && type !== 'append') return;
             for (const msg of messages) {
@@ -882,7 +882,7 @@ async function connectToWhatsApp(phoneNumber = null) {
                 pendingPairNumber = null;
                 startBackgroundChecks();
                 startPaymentPolling();
-                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}\n\nUse /listgroups, /setids ou /setlinks para configurar tudo.`);
+                await bot.telegram.sendMessage(ADMIN_CHAT_ID, `✅ WhatsApp conectado!\nID: ${sock.user?.id || ''}`);
             }
 
             if (connection === 'close') {
@@ -912,7 +912,7 @@ async function connectToWhatsApp(phoneNumber = null) {
 bot.start(async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return ctx.reply('Acesso negado.');
     await ctx.reply(
-        `🤖 *Painel do Bot (Edição de Bloqueio -> Welcome + Teste Solo)*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
+        `🤖 *Painel do Bot (Edição de Bloqueio -> Welcome)*\n\nStatus: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\n\n` +
         `*Configurar IDs e Links:*\n` +
         `/setgroupjid - JID do Grupo\n` +
         `/setchanneljid - JID do Canal\n` +
@@ -921,7 +921,7 @@ bot.start(async (ctx) => {
         `/setids - Definir Grupo | Canal (JIDs)\n` +
         `/setlinks - Definir Grupo | Canal (Links)\n` +
         `/listgroups - Listar grupos e JIDs\n\n` +
-        `*Testes Solo (sem outra pessoa):*\n` +
+        `*Testes Solo:*\n` +
         `/testlock - Enviar mensagem de bloqueio\n` +
         `/testjoin - Simular entrada e editar para boas-vindas\n` +
         `/testsair - Simular saída (bloquear de novo)\n` +
@@ -954,7 +954,6 @@ bot.command('status', async (ctx) => {
     await ctx.reply(`Status: ${isConnected ? '✅ Conectado' : '❌ Desconectado'}\nGrupo JID: ${botConfig.groupJid || '(vazio)'}\nCanal JID: ${botConfig.channelJid || '(vazio)'}\nGrupo Link: ${botConfig.groupLink || '(vazio)'}\nCanal Link: ${botConfig.channelLink || '(vazio)'}\nMP: ${botConfig.mercadoPagoAccessToken ? '✅ configurado' : '❌ não configurado'}`);
 });
 
-// ---- CONFIGURAR IDS E LINKS A QUALQUER MOMENTO ----
 bot.command('setgroupjid', async (ctx) => {
     if (String(ctx.from.id) !== ADMIN_CHAT_ID) return;
     const raw = ctx.message.text.replace(/^\/setgroupjid\s*/i, '').trim();
@@ -1056,7 +1055,7 @@ bot.command('listgroups', async (ctx) => {
     }
 });
 
-// ---- TESTES SOLO (SEM PRECISAR DE OUTRA PESSOA) ----
+// ---- TESTES SOLO ----
 function getTestTargetUser() {
     const target = TEST_NUMBER || (sock?.user?.id?.split(':')[0] || '').replace(/\D/g, '');
     if (!target) return null;
