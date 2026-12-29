@@ -1,7 +1,7 @@
 {
   "name": "doguinha-store-bot",
-  "version": "2.1.9",
-  "description": "DOGUINHA STORE - Painel Admin 1 + Base Telegram/WhatsApp/Postgres/PIX",
+  "version": "2.2.0",
+  "description": "DOGUINHA STORE - Bot completo Telegram + WhatsApp",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -11,6 +11,7 @@
     "axios": "^1.7.9",
     "express": "^4.21.2",
     "node-cron": "^3.0.3",
+    "nodemailer": "^6.9.16",
     "pdfkit": "^0.15.0",
     "pg": "^8.13.1",
     "pino": "^9.6.0",
