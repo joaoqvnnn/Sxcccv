@@ -26,7 +26,7 @@ const {
 } = require('./admin_panel_4');
 
 const memberFlow = require('./member_flow');
-const { startExpirationMonitor, maskNumber } = require('./member_services');
+const { startExpirationMonitor } = require('./member_services');
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
@@ -52,11 +52,11 @@ process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?
 function cleanNumber(raw) { return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
 function jidOf(input) { const s = String(input || ''); return s.includes('@') ? s : s.replace(/\D/g, '') + '@s.whatsapp.net'; }
 
-// Desembrulha deviceSentMessage (fromMe), ephemeral, viewOnce etc.
+// Desembrulha TODOS os envelopes possíveis (deviceSentMessage, ephemeral, viewOnce, etc.)
 function unwrapMessage(m) {
     let msg = m;
     let guard = 0;
-    while (msg && guard < 10) {
+    while (msg && guard < 12) {
         guard++;
         if (msg.deviceSentMessage?.message) { msg = msg.deviceSentMessage.message; continue; }
         if (msg.ephemeralMessage?.message) { msg = msg.ephemeralMessage.message; continue; }
@@ -71,21 +71,38 @@ function unwrapMessage(m) {
 }
 
 function getBizNode() {
-    return { tag: 'biz', attrs: {}, content: [{ tag: 'interactive', attrs: { type: 'native_flow', v: '1' }, content: [{ tag: 'native_flow', attrs: { name: 'mixed', v: '9' } }] }] };
+    return {
+        tag: 'biz', attrs: {},
+        content: [{
+            tag: 'interactive', attrs: { type: 'native_flow', v: '1' },
+            content: [{ tag: 'native_flow', attrs: { name: 'mixed', v: '9' } }]
+        }]
+    };
 }
 
 function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
     const nativeButtons = buttons.map(b => {
         if (b.type === 'url' || b.type === 'cta_url') {
-            return { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url || b.value, merchant_url: b.url || b.value }) };
+            return {
+                name: 'cta_url',
+                buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url || b.value, merchant_url: b.url || b.value })
+            };
         }
         if (b.type === 'copy' || b.type === 'cta_copy') {
-            return { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: b.text, copy_code: b.copyCode || b.value || '' }) };
+            return {
+                name: 'cta_copy',
+                buttonParamsJson: JSON.stringify({ display_text: b.text, copy_code: b.copyCode || b.value || '' })
+            };
         }
-        return { name: 'quick_reply', buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value }) };
+        return {
+            name: 'quick_reply',
+            buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value })
+        };
     });
+
     const msg = proto.Message.InteractiveMessage.create({
-        body: { text: body }, footer: { text: footer || '' },
+        body: { text: body },
+        footer: { text: footer || '' },
         nativeFlowMessage: { buttons: nativeButtons, messageParamsJson: '' }
     });
     if (title) msg.header = { title, hasMediaAttachment: false };
@@ -101,19 +118,35 @@ async function sendWaInteractive(jid, opts) {
     return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
 }
 
-// Extrai ID do botão desembrulhando deviceSentMessage
+// Extrai ID do botão em TODOS os formatos possíveis
 function extractButtonId(msg) {
-    let m = unwrapMessage(msg.message);
+    const m = unwrapMessage(msg.message);
     if (!m) return null;
+
     if (m.buttonsResponseMessage?.selectedButtonId) return m.buttonsResponseMessage.selectedButtonId;
     if (m.templateButtonReplyMessage?.selectedId) return m.templateButtonReplyMessage.selectedId;
     if (m.listResponseMessage?.singleSelectReply?.selectedRowId) return m.listResponseMessage.singleSelectReply.selectedRowId;
-    if (m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
-        try {
-            const p = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
-            return p.id || p.selected_id || p.buttonId || p.button_id || null;
-        } catch (e) {}
+
+    if (m.interactiveResponseMessage) {
+        const ir = m.interactiveResponseMessage;
+        if (ir.body?.text) {
+            // Alguns clientes mandam o id dentro de body.text
+            const bt = String(ir.body.text).trim();
+            if (bt && /^[a-zA-Z0-9_\-:.]+$/.test(bt)) return bt;
+        }
+        const pj = ir.nativeFlowResponseMessage?.paramsJson;
+        if (pj) {
+            try {
+                const p = JSON.parse(pj);
+                const id = p.id || p.selected_id || p.buttonId || p.button_id || p.selectedId || p.value;
+                if (id) return String(id);
+            } catch (e) {}
+        }
     }
+
+    // Fallback: quickReplyMessage
+    if (m.quickReplyMessage?.text) return String(m.quickReplyMessage.text);
+
     return null;
 }
 
@@ -131,9 +164,19 @@ async function isNumberInGroup(groupJid, number, force = false) {
     const cached = metadataCache[groupJid];
     let participants = null;
     if (!force && cached && Date.now() - cached.timestamp < 3000) participants = cached.participants;
-    else { try { const meta = await sock.groupMetadata(groupJid); participants = meta?.participants || []; metadataCache[groupJid] = { timestamp: Date.now(), participants }; } catch (e) { participants = cached?.participants || []; } }
+    else {
+        try {
+            const meta = await sock.groupMetadata(groupJid);
+            participants = meta?.participants || [];
+            metadataCache[groupJid] = { timestamp: Date.now(), participants };
+        } catch (e) { participants = cached?.participants || []; }
+    }
     const target = cleanNumber(number);
-    return (participants || []).some(p => { const ids = participantIds(p); for (const id of ids) if (cleanNumber(id) === target) return true; return false; });
+    return (participants || []).some(p => {
+        const ids = participantIds(p);
+        for (const id of ids) if (cleanNumber(id) === target) return true;
+        return false;
+    });
 }
 
 const waBridge = {
@@ -146,8 +189,13 @@ const waBridge = {
     sendCarousel: async (target, carousel) => { await sendCarouselReal(waBridge, target, carousel); },
     requestPair: async (phone) => {
         const now = Date.now();
-        if (now - lastPairingAttempt < PAIRING_COOLDOWN_MS) { const rem = Math.ceil((PAIRING_COOLDOWN_MS - (now - lastPairingAttempt)) / 60000); await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⏳ Aguarde ' + rem + ' min.'); return; }
-        lastPairingAttempt = now; await closeSocket(); clearAuthDir();
+        if (now - lastPairingAttempt < PAIRING_COOLDOWN_MS) {
+            const rem = Math.ceil((PAIRING_COOLDOWN_MS - (now - lastPairingAttempt)) / 60000);
+            await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⏳ Aguarde ' + rem + ' min.');
+            return;
+        }
+        lastPairingAttempt = now;
+        await closeSocket(); clearAuthDir();
         pendingPairNumber = String(phone).replace(/\D/g, '');
         await connectWhatsApp(pendingPairNumber);
     },
@@ -217,7 +265,6 @@ async function handleIncomingMessage(msg) {
     const jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast') return;
 
-    // IMPORTANTE: desembrulha deviceSentMessage antes de ler texto/botão
     const unwrapped = unwrapMessage(msg.message);
     if (!unwrapped) return;
 
@@ -226,8 +273,20 @@ async function handleIncomingMessage(msg) {
 
     const isGroup = jid.endsWith('@g.us');
     const fromMe = !!msg.key.fromMe;
+
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
-    const btnIdRaw = extractButtonId(msg);
+
+    // Extrai ID do botão em TODOS os formatos
+    let btnId = extractButtonId(msg);
+
+    // Se veio clique via botão, tenta pegar id do contexto do clique
+    if (!btnId && content.interactiveResponseMessage) {
+        // Fallback: tentar ler body.text quando o cliente manda só o display_text
+        const bt = content.interactiveResponseMessage?.body?.text;
+        if (bt && String(bt).trim()) {
+            btnId = null; // o resolveButtonFromText cuidará
+        }
+    }
 
     let number = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(msg.key.participant);
     if (!number && isGroup) number = cleanNumber(msg.key.participant);
@@ -236,12 +295,24 @@ async function handleIncomingMessage(msg) {
     if (!number) return;
 
     const st = ensureP4State(db.getState());
-    let btnId = btnIdRaw;
-    if (!btnId && text) {
-        const resolved = memberFlow.resolveButtonFromText(text, st, number);
-        if (resolved) btnId = resolved;
+
+    // LOG de diagnóstico
+    if (btnId || content.interactiveResponseMessage || content.buttonsResponseMessage || content.quickReplyMessage) {
+        console.log(`[CLICK] jid=${jid} fromMe=${fromMe} btnId=${btnId} text="${text.slice(0, 40)}"`);
+    } else if (text && (isTestCommand(text) || !isGroup)) {
+        console.log(`[TEXT] jid=${jid} fromMe=${fromMe} num=${number} text="${text.slice(0, 60)}"`);
     }
 
+    // Resolve botão por texto (cobre cliques no próprio número e quick_reply citado)
+    if (!btnId && text) {
+        const resolved = memberFlow.resolveButtonFromText(text, st, number);
+        if (resolved) {
+            btnId = resolved;
+            console.log(`[CLICK->RESOLVED] "${text.slice(0, 40)}" => ${btnId}`);
+        }
+    }
+
+    // Filtros de teste pelo próprio número
     if (isGroup && !fromMe) return;
     if (fromMe) {
         const okTest = isTestCommand(text) || !!btnId;
@@ -251,11 +322,7 @@ async function handleIncomingMessage(msg) {
     const user = db.getOrCreateUser(number, msg.pushName || '');
     if (text && !btnId) { try { attributeIncomingCode(user, text); } catch (e) {} }
 
-    // Cria msg "normalizada" com a mensagem desembrulhada para o memberFlow
-    const normalizedMsg = {
-        ...msg,
-        message: unwrapped
-    };
+    const normalizedMsg = { ...msg, message: unwrapped };
 
     try { await memberFlow.handleMemberMessage(normalizedMsg, user, btnId); }
     catch (e) { console.error('[MEMBER-ERR]', e.message); }
@@ -429,7 +496,10 @@ app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
 
     const credsFile = path.join(AUTH_DIR, 'creds.json');
     if (fs.existsSync(credsFile)) {
-        try { const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8')); if (creds.registered) await connectWhatsApp(null); } catch (e) {}
+        try {
+            const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+            if (creds.registered) await connectWhatsApp(null);
+        } catch (e) {}
     }
 })();
 
