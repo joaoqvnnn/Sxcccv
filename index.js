@@ -18,7 +18,7 @@ const axios = require('axios');
 
 const db = require('./db');
 const pixService = require('./pix_service');
-const { registerAdminPanel1 } = require('./admin_panel_1');
+const { registerAdminPanel1, isAdmin } = require('./admin_panel_1');
 const { registerAdminPanel2 } = require('./admin_panel_2');
 const {
     registerAdminPanel3,
@@ -44,13 +44,11 @@ const waFlow1 = require('./whatsapp_flow_1');
 const waFlow2 = require('./whatsapp_flow_2');
 const waFlow3 = require('./whatsapp_flow_3');
 
-// ---- CONFIGURAÇÕES ----
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
 const PORT = process.env.PORT || 3000;
 const AUTH_DIR = process.env.AUTH_DIR || 'auth_info_baileys';
 
-// ---- ESTADO GLOBAL ----
 let sock = null;
 let isConnected = false;
 let connGeneration = 0;
@@ -67,11 +65,7 @@ bot.catch((err, ctx) => console.error('[TG-ERR]', err?.message || err));
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e?.message || e));
 process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?.message || r));
 
-// ---- UTILITÁRIOS ----
-function cleanNumber(raw) {
-    return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-}
-
+function cleanNumber(raw) { return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
 function jidOf(input) {
     const s = String(input || '');
     if (s.includes('@')) return s;
@@ -104,10 +98,7 @@ function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
         }
         return {
             name: 'quick_reply',
-            buttonParamsJson: JSON.stringify({
-                display_text: b.text,
-                id: b.id || b.value
-            })
+            buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value })
         };
     });
 
@@ -151,7 +142,6 @@ function extractButtonId(msg) {
     return null;
 }
 
-// ---- VERIFICAÇÃO DE MEMBRO EM GRUPO ----
 function participantIds(p) {
     const set = new Set();
     if (!p) return set;
@@ -194,7 +184,6 @@ async function isNumberInGroup(groupJid, number, force = false) {
     });
 }
 
-// ---- WABRIDGE ----
 const waBridge = {
     getStatus: () => ({ connected: isConnected, id: sock?.user?.id || null }),
     sendText: async (target, text) => {
@@ -219,6 +208,11 @@ const waBridge = {
         if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
         return sendWaInteractive(jidOf(target), opts);
     },
+    // NOVO: envio de List Message nativo
+    sendList: async (target, listObj) => {
+        if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
+        return sock.sendMessage(jidOf(target), { list: listObj });
+    },
     sendCarousel: async (target, carousel) => {
         await sendCarouselReal(waBridge, target, carousel);
     },
@@ -241,13 +235,23 @@ const waBridge = {
     }
 };
 
-// ---- REGISTRA PAINÉIS ADMIN ----
 registerAdminPanel1(bot, waBridge);
 registerAdminPanel2(bot, waBridge);
 registerAdminPanel3(bot, waBridge);
 registerAdminPanel4(bot, waBridge);
 
-// ---- INICIALIZA OS FLUXOS DO CLIENTE ----
+// Comando rápido de admin para configurar a URL do botão "Copiar Link de Indicação"
+bot.command('setrefcopy', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Acesso negado.');
+    const url = ctx.message.text.replace(/^\/setrefcopy\s*/i, '').trim();
+    if (!url) return ctx.reply('Use: /setrefcopy https://seu-site.com/indicacao');
+    const st = ensureP4State(db.getState());
+    st.settings.referralCopyUrl = url;
+    db.save();
+    db.logAudit(ctx.from.id, 'SET_REFCOPY', url);
+    await ctx.reply('✅ URL do botão "Copiar Link de Indicação" atualizada para:\n' + url);
+});
+
 waFlow1.initFlow1({
     db,
     pixService,
@@ -281,18 +285,13 @@ waFlow3.initFlow3({
     ensureP4State
 });
 
-// ---- DETECÇÃO DE COMANDO DE TESTE (ENVIADO PELO PRÓPRIO NÚMERO) ----
 function isTestCommandText(text) {
     if (!text) return false;
     const t = text.trim().toLowerCase();
-
     if (['oi', 'olá', 'ola', 'menu', 'start'].includes(t)) return true;
-
-    // Comandos com barra usados no fluxo do cliente
     return /^\/(menu|start|pix|cat|p|ver|comprar|confirmar|cancelar|cred|credenciais|ativar|conta|minhaconta|compras|pdf|bonus|assoc|associados|ref|link|converter|confirmar_conv|cancelar_conv|suporte|ajuda|help|teste)\b/i.test(t);
 }
 
-// ---- HANDLER PRINCIPAL DO WHATSAPP ----
 async function handleIncomingMessage(msg) {
     let jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast') return;
@@ -306,40 +305,28 @@ async function handleIncomingMessage(msg) {
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
     const btnId = extractButtonId(msg);
 
-    // Descobre o número do remetente
-    let number =
-        cleanNumber(msg.key.senderPn) ||
-        cleanNumber(msg.key.remoteJidAlt) ||
-        cleanNumber(msg.key.participant);
-
+    let number = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(msg.key.participant);
     if (!number && isGroup) number = cleanNumber(msg.key.participant);
     if (!number) number = cleanNumber(jid);
     if (!number && fromMe) number = cleanNumber(sock?.user?.id);
     if (!number) return;
 
-    // ---- REGRA DE FILTRO PARA MODO DE TESTE PELO PRÓPRIO NÚMERO ----
-    // - Mensagens recebidas de clientes em grupo são ignoradas.
-    // - Mensagens do próprio bot só são processadas se forem um comando de teste
-    //   (ex.: /menu, menu, oi, /pix 8, /conta, ...) ou clique em botão.
     if (isGroup && !fromMe) return;
 
     if (fromMe) {
         const isTest = isTestCommandText(text);
         const isOwnButtonClick = !!btnId;
-        if (!isTest && !isOwnButtonClick) return; // evita loop com mensagens automáticas do bot
+        if (!isTest && !isOwnButtonClick) return;
     }
 
     const user = db.getOrCreateUser(number, msg.pushName || '');
     user.name = user.name || msg.pushName || ('Cliente ' + number.slice(-4));
 
-    // Atribuição de deep link / código de indicação
     let attributed = null;
     if (text && !btnId) {
         try { attributed = attributeIncomingCode(user, text); } catch (e) {}
     }
 
-    // Se veio um comando de deep link ("start promo_x", "ref_123", etc.) sem botão,
-    // trata como entrada para mostrar menu/bloqueio.
     let effectiveBtn = btnId;
     if (!effectiveBtn && attributed && text) {
         const tLower = text.toLowerCase().trim();
@@ -348,29 +335,23 @@ async function handleIncomingMessage(msg) {
         }
     }
 
-    // 1) Bloqueio / Menu Principal / PIX
     try {
         const handled1 = await waFlow1.handleFlow1Message(msg, user, effectiveBtn);
         if (handled1) return;
     } catch (e) { console.error('[FLOW1-ERR]', e.message); }
 
-    // 2) Catálogo / Produtos / Compra / Credenciais / Ativação
     try {
         const handled2 = await waFlow2.handleFlow2Message(msg, user, effectiveBtn);
         if (handled2) return;
     } catch (e) { console.error('[FLOW2-ERR]', e.message); }
 
-    // 3) Conta / PDF / Bônus / Associados / Suporte
     try {
         const handled3 = await waFlow3.handleFlow3Message(msg, user, effectiveBtn);
         if (handled3) return;
     } catch (e) { console.error('[FLOW3-ERR]', e.message); }
 }
 
-// ---- CONEXÃO WHATSAPP ----
-function clearAuthDir() {
-    try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {}
-}
+function clearAuthDir() { try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {} }
 
 async function closeSocket() {
     connGeneration++;
@@ -416,7 +397,6 @@ async function connectWhatsApp(phoneNumber = null) {
             }
         });
 
-        // ---- EVENTO DE ENTRADA/SAÍDA EM GRUPO ----
         sock.ev.on('group-participants.update', async (update) => {
             const { id: groupJid, participants, action } = update;
             delete metadataCache[groupJid];
@@ -458,7 +438,6 @@ async function connectWhatsApp(phoneNumber = null) {
             }
         });
 
-        // ---- CONEXÃO ----
         sock.ev.on('connection.update', async (update) => {
             if (myGen !== connGeneration) return;
             const { connection, lastDisconnect, qr } = update;
@@ -504,7 +483,6 @@ async function connectWhatsApp(phoneNumber = null) {
     }
 }
 
-// ---- MONITOR DE ESTOQUE (NOTIFICA CANAL) ----
 function startStockMonitor() {
     setInterval(async () => {
         if (!isConnected || !sock) return;
@@ -520,7 +498,6 @@ function startStockMonitor() {
     }, 15000);
 }
 
-// ---- EXPRESS + WEBHOOK ----
 const app = express();
 app.use(express.json());
 app.get('/', (req, res) => res.send('DOGUINHA STORE rodando. WhatsApp: ' + isConnected));
@@ -550,14 +527,11 @@ app.post('/webhook/mercadopago', async (req, res) => {
             }
         }
         res.sendStatus(200);
-    } catch (e) {
-        res.sendStatus(200);
-    }
+    } catch (e) { res.sendStatus(200); }
 });
 
 app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
 
-// ---- INICIALIZAÇÃO ----
 (async () => {
     await db.initDB();
     await bot.launch();
