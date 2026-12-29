@@ -13,7 +13,7 @@ function initMemberFlow(injected) { deps = injected; }
 const STATE_FILE = process.env.WA_MEMBER_STATE_FILE || 'wa_member_state.json';
 
 function loadState() {
-    let base = { verified: {}, locks: {}, states: {}, credFlow: {}, lastProduct: {}, lastPurchase: {}, lastCatalogPage: {} };
+    const base = { verified: {}, locks: {}, states: {}, credFlow: {}, lastProduct: {}, lastPurchase: {}, lastCatalogPage: {} };
     try {
         if (fs.existsSync(STATE_FILE)) {
             const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
@@ -28,7 +28,6 @@ let store = loadState();
 function money(v) { return db.fmtMoney(v); }
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-// Normaliza texto para comparação de botões (remove emojis, acentos, espaços)
 function normText(s) {
     return String(s || '')
         .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -36,7 +35,80 @@ function normText(s) {
         .replace(/[^a-z0-9]/g, '');
 }
 
-// Converte texto de botão clicado (Quick Reply citado) para ID interno
+// Mapa padrão de textos de botão → ID interno
+const DEFAULT_MAP = {
+    // Menu principal
+    adicionarsaldo: 'main_pix',
+    adicionarsal: 'main_pix',
+    recarregar: 'main_pix',
+    pix: 'main_pix',
+    assinaturaspremium: 'main_catalog',
+    assinatura: 'main_catalog',
+    catalogo: 'main_catalog',
+    servicos: 'main_catalog',
+    verservicos: 'main_catalog',
+    meuservicos: 'main_catalog',
+    minhaconta: 'main_account',
+    conta: 'main_account',
+    perfil: 'main_account',
+    areadeassociado: 'main_associate',
+    areadoassociado: 'main_associate',
+    associado: 'main_associate',
+    associados: 'main_associate',
+    afiliados: 'main_associate',
+    contatodosuporte: 'main_support',
+    suporte: 'main_support',
+    ajuda: 'main_support',
+    // Navegação
+    menupprincipal: 'main_menu',
+    menuprincipal: 'main_menu',
+    voltar: 'main_menu',
+    inicio: 'main_menu',
+    menu: 'main_menu',
+    proximapagina: 'catalog_next',
+    proximo: 'catalog_next',
+    proxima: 'catalog_next',
+    paginaanterior: 'catalog_prev',
+    anterior: 'catalog_prev',
+    voltarPagina: 'catalog_prev',
+    // PIX
+    digitoutrovalor: 'pix_custom',
+    outrovalor: 'pix_custom',
+    personalizado: 'pix_custom',
+    cancelar: 'cancel_generic',
+    // Produto
+    comprar: 'prod_buy',
+    confirmarcompra: 'prod_confirm',
+    confirmar: 'prod_confirm',
+    cancelarcompra: 'cancel_generic',
+    vercredenciais: 'prod_creds',
+    ativarproduto: 'prod_activate',
+    ativar: 'prod_activate',
+    // Conta
+    minhascompras: 'account_buys',
+    compras: 'account_buys',
+    resgatarbonus: 'account_bonus',
+    resgatarbônus: 'account_bonus',
+    bonus: 'account_bonus',
+    // Associado
+    copiarlink: 'copy_ref',
+    copiarlinkdeindicacao: 'copy_ref',
+    copiar: 'copy_ref',
+    linkdeindicacao: 'copy_ref',
+    convertercomissao: 'assoc_convert',
+    convertercomissão: 'assoc_convert',
+    converter: 'assoc_convert',
+    confirmarconversao: 'assoc_convert_yes',
+    cancelarconversao: 'assoc_convert_no',
+    // Código / termos
+    validarcodigo: 'validate_code_btn',
+    validarcódigo: 'validate_code_btn',
+    aceitoostermos: 'cred_accept_terms',
+    aceitostermos: 'cred_accept_terms',
+    aceito: 'cred_accept_terms',
+    saibamais: null
+};
+
 function resolveButtonFromText(text, st, userNum) {
     const n = normText(text);
     if (!n) return null;
@@ -45,64 +117,34 @@ function resolveButtonFromText(text, st, userNum) {
     const lists = [st.buttons?.main || [], st.buttons?.lock || []];
     for (const list of lists) {
         for (const b of list) {
-            if (normText(b.text) === n || n.includes(normText(b.text)) || normText(b.text).includes(n)) {
+            const nb = normText(b.text);
+            if (!nb) continue;
+            if (nb === n || n.includes(nb) || nb.includes(n)) {
                 return b.value || b.id || null;
             }
         }
     }
 
-    // 2) Mapa padrão
-    const map = {
-        adicionarsaldo: 'main_pix',
-        botaoadicionarsaldo: 'main_pix',
-        assinaturaspremium: 'main_catalog',
-        servicos: 'main_catalog',
-        verservicos: 'main_catalog',
-        catálogo: 'main_catalog',
-        catalogo: 'main_catalog',
-        minhaconta: 'main_account',
-        areadeassociado: 'main_associate',
-        areadoassociado: 'main_associate',
-        associados: 'main_associate',
-        contatodosuporte: 'main_support',
-        suporte: 'main_support',
-        contato: 'main_support',
-        menupprincipal: 'main_menu',
-        menprincipal: 'main_menu',
-        menu: 'main_menu',
-        voltar: 'main_menu',
-        digitoutrovalor: 'pix_custom',
-        comprar: 'prod_buy',
-        confirmarcompra: 'prod_confirm',
-        vercredenciais: 'prod_creds',
-        ativarproduto: 'prod_activate',
-        minhascompras: 'account_buys',
-        resgatarbonus: 'account_bonus',
-        resgatarbônus: 'account_bonus',
-        copiarlink: 'copy_ref',
-        copiarlinkdeindicacao: 'copy_ref',
-        convertercomissao: 'assoc_convert',
-        convertercomissão: 'assoc_convert',
-        proximapagina: 'catalog_next',
-        paginaanterior: 'catalog_prev',
-        validarcodigo: 'validate_code_btn',
-        validarcódigo: 'validate_code_btn',
-        aceitoostermos: 'cred_accept_terms',
-        aceitostermos: 'cred_accept_terms',
-        aceito: 'cred_accept_terms',
-        cancelar: 'cancel_generic'
-    };
+    // 2) Mapa padrão (exato)
+    if (DEFAULT_MAP[n] !== undefined) return DEFAULT_MAP[n];
 
-    if (map[n]) return map[n];
-    for (const k of Object.keys(map)) {
-        if (n === k || n.includes(k)) return map[k];
+    // 3) Mapa padrão (parcial)
+    for (const k of Object.keys(DEFAULT_MAP)) {
+        if (!k) continue;
+        if (n === k || n.includes(k) || k.includes(n)) {
+            if (DEFAULT_MAP[k]) return DEFAULT_MAP[k];
+        }
     }
 
-    // 3) Se está em lista de produtos e clicou no nome do produto
+    // 4) Nome de produto (para catálogo)
     const allProducts = (st.products || []).filter(p => p.active !== false);
     for (const p of allProducts) {
         if (normText(p.name) === n) return 'prod_view_' + p.id;
     }
+
+    // 5) Valores PIX: "PIX R$ 5,00" / "pix 5,00" / "5,00"
+    const mPix = n.match(/pixr(\d+)/);
+    if (mPix) return 'pix_val_' + mPix[1];
 
     return null;
 }
@@ -120,7 +162,6 @@ async function simulateTyping(jid, ms = 3500) {
     } catch (e) { await sleep(ms); }
 }
 
-// Timer global: expira estados (bônus sem botões / pix personalizado)
 setInterval(async () => {
     const now = Date.now();
     let changed = false;
@@ -143,7 +184,6 @@ setInterval(async () => {
     if (changed) saveState(store);
 }, 3000);
 
-// ---- BLOQUEIO ----
 async function sendLockMessage(jid, user) {
     const st = ensureP4State(db.getState());
     const dests = (st.destinations || []).filter(d => d.required !== false);
@@ -187,7 +227,6 @@ async function sendUnlockedAndWelcome(jid, user) {
     await sendMainWelcome(jid, user);
 }
 
-// ---- MENU PRINCIPAL ----
 async function sendMainWelcome(jid, user) {
     const st = ensureP4State(db.getState());
     const body = (st.messages.welcome || '🎉 *BEM-VINDO(A) À {store}!*')
@@ -211,7 +250,6 @@ async function sendMainWelcome(jid, user) {
     catch (e) { await deps.waBridge.sendText(jid, body); }
 }
 
-// ---- MENU PIX ----
 async function sendPixMenu(jid, user) {
     const st = pixService.ensurePixState(db.getState());
     const buttons = (st.settings.pixPresetValues || []).map(v => ({ id: 'pix_val_' + v, text: '💠 PIX R$ ' + money(v), type: 'reply' }));
@@ -235,7 +273,6 @@ async function askCustomPixValue(jid, user, isRetry = false) {
     } catch (e) { await deps.waBridge.sendText(jid, body); }
 }
 
-// ---- FLUXO PIX CORRIGIDO ----
 async function startPixFlow(jid, user, amount) {
     const st = pixService.ensurePixState(db.getState());
     const min = Number(st.settings.pixMin || 5);
@@ -259,10 +296,7 @@ async function startPixFlow(jid, user, amount) {
         return;
     }
 
-    // 1) Mensagem "Gerando pagamento"
     const loading = await deps.waBridge.sendText(jid, st.messages.pixGenerating || '⏳ *Gerando pagamento, aguarde...*');
-
-    // 2) Digitando por 3.5s
     await simulateTyping(jid, 3500);
 
     let res;
@@ -271,8 +305,7 @@ async function startPixFlow(jid, user, amount) {
 
     if (res.pendingExists) {
         const p = res.payment;
-        const pendingText = (st.messages.pixPending || '⚠️ *PAGAMENTO PENDENTE!*')
-            .replace(/{txid}/g, p.id).replace(/{amount}/g, money(p.amount));
+        const pendingText = (st.messages.pixPending || '⚠️ *PAGAMENTO PENDENTE!*').replace(/{txid}/g, p.id).replace(/{amount}/g, money(p.amount));
         try { await deps.getSock().sendMessage(jid, { text: pendingText, edit: loading.key }); }
         catch (e) { await deps.waBridge.sendText(jid, pendingText); }
         await deps.waBridge.sendText(jid, '`' + p.qrCode + '`');
@@ -286,7 +319,6 @@ async function startPixFlow(jid, user, amount) {
         .replace(/{expiry}/g, pixService.formatExpiry(p.expiresAt))
         .replace(/{expire}/g, String(st.settings.pixExpireMinutes || 30));
 
-    // 3) Edita a mensagem "Gerando" para status curto
     try {
         await deps.getSock().sendMessage(jid, {
             text: '✅ *Pagamento gerado!*\n\nSeu código de pagamento está pronto.',
@@ -296,7 +328,6 @@ async function startPixFlow(jid, user, amount) {
         await deps.waBridge.sendText(jid, '✅ *Pagamento gerado!*');
     }
 
-    // 4) Envia QR + texto exatamente 1 vez
     try {
         const qrBuf = await pixService.generateQrBuffer(p.qrCode);
         await deps.waBridge.sendImage(jid, qrBuf, details);
@@ -304,7 +335,6 @@ async function startPixFlow(jid, user, amount) {
         await deps.waBridge.sendText(jid, details);
     }
 
-    // 5) Mensagem separada com botão copiar (cta_copy nativo + quick_reply fallback)
     const readyMsg = '✅ *Pagamento gerado!*\n\nSeu código de pagamento está pronto. Clique abaixo para copiar.';
     try {
         await deps.waBridge.sendInteractive(jid, {
@@ -314,18 +344,14 @@ async function startPixFlow(jid, user, amount) {
                 { type: 'reply', id: 'main_menu', text: '🏠 Menu Principal' }
             ]
         });
-    } catch (e) {
-        await deps.waBridge.sendText(jid, readyMsg);
-    }
+    } catch (e) { await deps.waBridge.sendText(jid, readyMsg); }
 
-    // 6) Envia o código PIX sozinho embaixo (sem botões) para garantir cópia manual
     await deps.waBridge.sendText(jid, '🔑 *Código PIX Copia e Cola:*\n\n`' + p.qrCode + '`');
 
     delete store.states[user.number];
     saveState(store);
 }
 
-// ---- CATÁLOGO EM LIST MESSAGE ----
 function getStock(pid) {
     const st = db.getState();
     return (st.inventory || []).filter(i => String(i.productId) === String(pid) && !i.sold).length;
@@ -372,7 +398,6 @@ async function sendCatalog(jid, user, page = 0) {
         if (deps.waBridge.sendList) await deps.waBridge.sendList(jid, listObj);
         else throw new Error('sem sendList');
     } catch (e) {
-        // Fallback com botões interativos de lista
         const buttons = slice.map(p => ({ id: 'prod_view_' + p.id, text: p.name.slice(0, 20) + ' - R$ ' + money(p.price), type: 'reply' }));
         if (safePage > 0) buttons.push({ id: 'catalog_page_' + (safePage - 1), text: '⬅️ Anterior', type: 'reply' });
         if (safePage < totalPages - 1) buttons.push({ id: 'catalog_page_' + (safePage + 1), text: 'Próxima ➡️', type: 'reply' });
@@ -381,7 +406,6 @@ async function sendCatalog(jid, user, page = 0) {
     }
 }
 
-// ---- DETALHES / COMPRA ----
 async function sendProductDetails(jid, user, pid) {
     const st = db.getState();
     const p = (st.products || []).find(x => String(x.id) === String(pid));
@@ -461,7 +485,6 @@ async function executePurchase(jid, user, pid) {
     st.transactions.unshift({ id: 'tx_' + Date.now(), userId: freshUser.id, type: 'purchase', amount: p.price, description: 'Compra: ' + p.name, createdAt: Date.now() });
     db.save();
 
-    // Notificação no Canal (compra)
     try { await sendPurchaseToChannel(freshUser, p); } catch (e) {}
 
     const body = (st.messages.purchaseSuccess || '🎉 *COMPRA REALIZADA COM SUCESSO!*\n📦 {product}\n💰 R$ {price}\n👛 Saldo: R$ {balance}\nObrigado!')
@@ -476,7 +499,6 @@ async function executePurchase(jid, user, pid) {
     await deps.waBridge.sendInteractive(jid, { body, buttons }).catch(() => deps.waBridge.sendText(jid, body));
 }
 
-// ---- NOTIFICAÇÃO DE COMPRA NO CANAL ----
 async function sendPurchaseToChannel(user, product) {
     const st = ensureP4State(db.getState());
     if (!st.settings.notifyPurchaseEnabled) return;
@@ -497,7 +519,6 @@ async function sendPurchaseToChannel(user, product) {
     } catch (e) {}
 }
 
-// ---- NOTIFICAÇÃO DE ESTOQUE (ABASTECIMENTO) NO CANAL ----
 async function sendStockToChannel(product, stockCount) {
     const st = ensureP4State(db.getState());
     if (!st.settings.notifyStockEnabled) return;
@@ -517,7 +538,6 @@ async function sendStockToChannel(product, stockCount) {
     } catch (e) {}
 }
 
-// ---- CREDENCIAIS COM FLOW ----
 async function handleCredentialsClick(jid, user, purchaseId) {
     const st = db.getState();
     const purchase = (st.purchases || []).find(x => String(x.id) === String(purchaseId) && String(x.userId) === String(user.id));
@@ -600,7 +620,8 @@ async function handleCredFlowText(jid, user, text) {
     }
 
     if (flow.step === 'terms') {
-        if (text.trim().toLowerCase() !== 'aceito' && text.trim().toLowerCase() !== 'aceito os termos') {
+        const t = normText(text);
+        if (t !== 'aceito' && t !== 'aceitoostermos' && t !== 'aceitostermos' && t !== 'sim') {
             await deps.waBridge.sendText(jid, '❌ Envie *ACEITO* para continuar.');
             return true;
         }
@@ -656,7 +677,6 @@ async function handleCredFlowText(jid, user, text) {
     return false;
 }
 
-// ---- MINHA CONTA / PDF / BÔNUS / ASSOCIADOS / SUPORTE ----
 async function sendAccount(jid, user) {
     const st = db.getState();
     const body = (st.messages.account || '📋 *SUA CONTA*\n👤 {name}\n📱 {number}\n💰 Saldo: R$ {balance}\n💎 Bônus: R$ {bonus}')
@@ -708,8 +728,6 @@ async function sendAssociate(jid, user) {
             ]
         });
     } catch (e) { await deps.waBridge.sendText(jid, body); }
-
-    // Envia link também em texto puro para cópia manual garantida
     await deps.waBridge.sendText(jid, '🔗 *Seu link exclusivo:*\n\n' + refLink);
 }
 
@@ -767,7 +785,6 @@ async function sendSupport(jid, user) {
     }).catch(() => deps.waBridge.sendText(jid, body + '\n' + link));
 }
 
-// ---- HANDLER PRINCIPAL ----
 async function handleMemberMessage(msg, user, btnId) {
     const jid = msg.key.remoteJid;
     const content = deps.normalizeMessageContent(msg.message);
@@ -775,13 +792,11 @@ async function handleMemberMessage(msg, user, btnId) {
     const lower = text.toLowerCase();
     const st = ensureP4State(db.getState());
 
-    // Resolve botão pelo texto caso seja Quick Reply citado
     if (!btnId && text) {
         const resolved = resolveButtonFromText(text, st, user.number);
         if (resolved) btnId = resolved;
     }
 
-    // 1) Credenciais
     if (btnId === 'cred_accept_terms') return await handleCredFlowText(jid, user, 'ACEITO');
     if (btnId === 'validate_code_btn') {
         if (store.credFlow[user.number]) {
@@ -792,7 +807,6 @@ async function handleMemberMessage(msg, user, btnId) {
     }
     if (store.credFlow[user.number]) return await handleCredFlowText(jid, user, text);
 
-    // 2) Estado PIX valor personalizado
     const cst = store.states[user.number];
     if (cst && cst.action === 'await_pix_value') {
         if (lower === '/cancelar' || btnId === 'pix_cancel_custom' || normText(text) === 'cancelar') {
@@ -807,7 +821,6 @@ async function handleMemberMessage(msg, user, btnId) {
         return true;
     }
 
-    // 3) Estado bônus
     if (cst && cst.action === 'await_bonus') {
         if (Date.now() > cst.expiresAt) {
             delete store.states[user.number]; saveState(store);
@@ -833,7 +846,6 @@ async function handleMemberMessage(msg, user, btnId) {
         return true;
     }
 
-    // 4) Verificação de bloqueio
     if (!store.verified[user.number]) {
         const ok = await deps.verifyAllDestinations(deps.getSock(), user.number);
         if (!ok.ok) {
@@ -849,7 +861,6 @@ async function handleMemberMessage(msg, user, btnId) {
         return true;
     }
 
-    // 5) Comandos de texto
     if (['oi', 'menu', '/start', 'start', '/menu'].includes(lower)) { await sendMainWelcome(jid, user); return true; }
     const mPix = lower.match(/^\/pix\s+([\d.,]+)$/);
     if (mPix) { await startPixFlow(jid, user, parseFloat(mPix[1].replace(',', '.'))); return true; }
@@ -872,7 +883,6 @@ async function handleMemberMessage(msg, user, btnId) {
     if (lower === '/assoc') { await sendAssociate(jid, user); return true; }
     if (lower === '/suporte') { await sendSupport(jid, user); return true; }
 
-    // 6) Botões resolvidos
     if (btnId) {
         if (btnId === 'main_menu') { await sendMainWelcome(jid, user); return true; }
         if (btnId === 'main_pix') { await sendPixMenu(jid, user); return true; }
@@ -894,7 +904,6 @@ async function handleMemberMessage(msg, user, btnId) {
         if (btnId === 'catalog_prev') { await sendCatalog(jid, user, Math.max(0, (store.lastCatalogPage[user.number] || 0) - 1)); return true; }
         if (btnId.startsWith('catalog_page_')) { await sendCatalog(jid, user, parseInt(btnId.replace('catalog_page_', ''), 10) || 0); return true; }
 
-        // Produto
         if (btnId.startsWith('prod_view_')) { await sendProductDetails(jid, user, btnId.replace('prod_view_', '')); return true; }
         if (btnId.startsWith('prod_buy_')) { await confirmProductPurchase(jid, user, btnId.replace('prod_buy_', '')); return true; }
         if (btnId.startsWith('prod_confirm_')) { await executePurchase(jid, user, btnId.replace('prod_confirm_', '')); return true; }
@@ -907,7 +916,6 @@ async function handleMemberMessage(msg, user, btnId) {
         if (btnId === 'prod_confirm' && store.lastProduct[user.number]) { await executePurchase(jid, user, store.lastProduct[user.number]); return true; }
         if (btnId === 'prod_creds' && store.lastPurchase[user.number]) { await handleCredentialsClick(jid, user, store.lastPurchase[user.number]); return true; }
 
-        // Conta / Bônus / Associados / Suporte
         if (btnId === 'main_account') { await sendAccount(jid, user); return true; }
         if (btnId === 'account_buys') { await sendPurchasesPDF(jid, user); return true; }
         if (btnId === 'account_bonus') { await askBonus(jid, user); return true; }
@@ -939,12 +947,7 @@ async function handleMemberMessage(msg, user, btnId) {
 }
 
 module.exports = {
-    initMemberFlow,
-    handleMemberMessage,
-    sendLockMessage,
-    sendUnlockedAndWelcome,
-    sendMainWelcome,
-    sendStockToChannel,
-    maskNumber,
-    resolveButtonFromText
+    initMemberFlow, handleMemberMessage, sendLockMessage,
+    sendUnlockedAndWelcome, sendMainWelcome, sendStockToChannel,
+    maskNumber, resolveButtonFromText
 };
