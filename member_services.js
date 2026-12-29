@@ -6,6 +6,7 @@ const { ensureP4State } = require('./admin_panel_4');
 
 function money(v) { return db.fmtMoney(v); }
 
+// Máscara: 573180771569 -> 573***69
 function maskNumber(num) {
     const clean = String(num || '').replace(/\D/g, '');
     if (clean.length <= 5) return clean;
@@ -15,8 +16,7 @@ function maskNumber(num) {
 function maskEmail(email) {
     const [user, domain] = String(email || '').split('@');
     if (!domain) return email || '';
-    const visible = user.slice(0, 2);
-    return visible + '***@' + domain;
+    return user.slice(0, 2) + '***@' + domain;
 }
 
 function hashPassword(pass) {
@@ -29,7 +29,7 @@ function formatDateBR(ts) {
     catch (e) { return '-'; }
 }
 
-// ---- GERA PDF COM PERSONALIZAÇÃO DO ADMIN ----
+// ---- PDF PERSONALIZÁVEL ----
 function generatePurchasesPDF(user, extra = {}) {
     return new Promise((resolve, reject) => {
         try {
@@ -45,29 +45,27 @@ function generatePurchasesPDF(user, extra = {}) {
             doc.on('data', c => chunks.push(c));
             doc.on('end', () => resolve(Buffer.concat(chunks)));
 
-            // Cabeçalho com cor personalizada
             doc.fillColor(color).font('Helvetica-Bold').fontSize(22).text(storeName, { align: 'center' });
             doc.moveDown(0.2);
             doc.fillColor(accentColor).font('Helvetica-Bold').fontSize(14).text('Histórico / Credenciais', { align: 'center' });
             doc.moveDown(0.2);
-            doc.fillColor('#444444').font('Helvetica').fontSize(10).text('Emitido em ' + formatDateBR(Date.now()), { align: 'center' });
+            doc.fillColor('#444').font('Helvetica').fontSize(10).text('Emitido em ' + formatDateBR(Date.now()), { align: 'center' });
             doc.moveDown(0.8);
 
             doc.strokeColor(accentColor).lineWidth(2).moveTo(40, doc.y).lineTo(555, doc.y).stroke();
             doc.moveDown(0.8);
 
-            doc.fillColor('#000000').font('Helvetica-Bold').fontSize(12).text('Dados do Cliente');
+            doc.fillColor('#000').font('Helvetica-Bold').fontSize(12).text('Dados do Cliente');
             doc.moveDown(0.3);
             doc.font('Helvetica').fontSize(11);
             doc.text('Nome: ' + (user.name || '-'));
-            doc.text('Número WhatsApp: ' + (user.number || '-'));
-            doc.text('E-mail cadastrado: ' + (user.email || extra.email || '-'));
-            doc.text('ID interno: ' + (user.id || '-'));
-            doc.text('Saldo atual: R$ ' + money(user.balance));
-            doc.text('Bônus atual: R$ ' + money(user.bonus));
+            doc.text('WhatsApp: ' + (user.number || '-'));
+            doc.text('E-mail: ' + (user.email || extra.email || '-'));
+            doc.text('Saldo: R$ ' + money(user.balance));
+            doc.text('Bônus: R$ ' + money(user.bonus));
             doc.moveDown(0.8);
 
-            doc.strokeColor('#cccccc').lineWidth(1).moveTo(40, doc.y).lineTo(555, doc.y).stroke();
+            doc.strokeColor('#ccc').lineWidth(1).moveTo(40, doc.y).lineTo(555, doc.y).stroke();
             doc.moveDown(0.8);
 
             if (extra.purchase) {
@@ -80,8 +78,7 @@ function generatePurchasesPDF(user, extra = {}) {
                 doc.text('Senha de acesso: ' + (b.password || '-'));
                 doc.text('Data: ' + formatDateBR(b.createdAt));
                 if (b.expiresAt) doc.text('Vencimento: ' + formatDateBR(b.expiresAt));
-                if (b.activationLink) doc.text('Link de ativação: ' + b.activationLink);
-                doc.moveDown(0.8);
+                if (b.activationLink) doc.text('Ativação: ' + b.activationLink);
             } else {
                 if (!buys.length) {
                     doc.font('Helvetica').fontSize(12).text('Nenhuma compra registrada.');
@@ -102,7 +99,7 @@ function generatePurchasesPDF(user, extra = {}) {
             }
 
             doc.moveDown(1);
-            doc.fillColor('#666666').font('Helvetica-Oblique').fontSize(9)
+            doc.fillColor('#666').font('Helvetica-Oblique').fontSize(9)
                 .text('Documento individual e protegido. Não compartilhe suas credenciais.', { align: 'center' });
 
             doc.end();
@@ -110,55 +107,43 @@ function generatePurchasesPDF(user, extra = {}) {
     });
 }
 
-// ---- ENVIO DE E-MAIL REAL (SMTP) ----
-function getMailTransport() {
+// ---- E-MAIL SMTP ----
+function getTransport() {
     const st = ensureP4State(db.getState());
     const s = st.settings;
     const host = s.smtpHost || process.env.SMTP_HOST;
     const port = Number(s.smtpPort || process.env.SMTP_PORT || 587);
     const user = s.smtpUser || process.env.SMTP_USER;
     const pass = s.smtpPass || process.env.SMTP_PASS;
-
     if (!host || !user || !pass) return null;
-
-    return nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465,
-        auth: { user, pass }
-    });
+    return nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } });
 }
 
 async function sendEmailWithCode(toEmail, code, storeName) {
     const st = ensureP4State(db.getState());
-    const transport = getMailTransport();
+    const transport = getTransport();
     if (!transport) {
-        console.warn('[EMAIL] SMTP não configurado. Código gerado:', code);
+        console.warn('[EMAIL] SMTP não configurado. Código:', code);
         return { simulated: true, code };
     }
     const from = st.settings.smtpFrom || process.env.SMTP_FROM || transport.options.auth.user;
     const html = `
         <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:20px;border:1px solid #ddd;border-radius:8px">
             <h2 style="color:#25D366">${storeName || 'DOGUINHA STORE'}</h2>
-            <p>Você solicitou a validação do seu e-mail para ativar suas credenciais.</p>
+            <p>Você solicitou a validação do seu e-mail.</p>
             <p>Seu código de 6 dígitos é:</p>
             <div style="font-size:32px;font-weight:bold;letter-spacing:6px;text-align:center;padding:16px;background:#f5f5f5;border-radius:8px">${code}</div>
             <p style="color:#666;font-size:12px">O código expira em 5 minutos. Não compartilhe com ninguém.</p>
         </div>
     `;
-    await transport.sendMail({
-        from,
-        to: toEmail,
-        subject: `Seu código de verificação - ${storeName || 'DOGUINHA STORE'}`,
-        html
-    });
+    await transport.sendMail({ from, to: toEmail, subject: `Código de verificação - ${storeName || 'DOGUINHA STORE'}`, html });
     return { simulated: false };
 }
 
 async function sendCredentialsEmail(toEmail, user, purchase) {
     const st = ensureP4State(db.getState());
     const storeName = st.settings.storeName || 'DOGUINHA STORE';
-    const transport = getMailTransport();
+    const transport = getTransport();
     const pdfBuf = await generatePurchasesPDF(user, { purchase, email: toEmail });
 
     if (!transport) {
@@ -174,93 +159,63 @@ async function sendCredentialsEmail(toEmail, user, purchase) {
             <p><b>Produto:</b> ${purchase.productName}</p>
             <p><b>E-mail de acesso:</b> ${purchase.email}</p>
             <p><b>Senha de acesso:</b> ${purchase.password}</p>
-            <p style="color:#666;font-size:12px">Em anexo está o PDF com os detalhes completos.</p>
+            <p style="color:#666;font-size:12px">Em anexo o PDF com os detalhes completos.</p>
         </div>
     `;
 
     await transport.sendMail({
-        from,
-        to: toEmail,
-        subject: `Credenciais - ${purchase.productName}`,
-        html,
-        attachments: [{
-            filename: `credenciais_${user.number}.pdf`,
-            content: pdfBuf,
-            contentType: 'application/pdf'
-        }]
+        from, to: toEmail, subject: `Credenciais - ${purchase.productName}`, html,
+        attachments: [{ filename: `credenciais_${user.number}.pdf`, content: pdfBuf, contentType: 'application/pdf' }]
     });
-
     return { simulated: false };
 }
 
-// ---- MONITOR DE EXPIRAÇÃO (3 DIAS ANTES + NO DIA) ----
+// ---- EXPIRAÇÃO: 3 DIAS ANTES + NO DIA ----
 function startExpirationMonitor(waBridge) {
     setInterval(async () => {
         try {
             const st = ensureP4State(db.getState());
             const now = Date.now();
-            const THREE_DAYS = 3 * 24 * 60 * 60 * 1000;
-            const botNumber = (st.settings.botWhatsAppNumber || '').replace(/\D/g, '');
-            const refLink = botNumber ? `https://wa.me/${botNumber}?text=${encodeURIComponent('start pix')}` : '';
+            const THREE = 3 * 24 * 60 * 60 * 1000;
+            const botNum = String(st.settings.botWhatsAppNumber || '').replace(/\D/g, '');
+            const deepLink = botNum ? `https://wa.me/${botNum}?text=${encodeURIComponent('/pix')}` : '';
 
             for (const p of st.purchases || []) {
                 if (!p.expiresAt) continue;
                 const jid = `${p.userId}@s.whatsapp.net`;
 
-                // 3 dias antes
-                if (!p.warned3d && p.expiresAt - now <= THREE_DAYS && p.expiresAt > now) {
+                if (!p.warned3d && p.expiresAt - now <= THREE && p.expiresAt > now) {
                     p.warned3d = true;
                     db.save();
                     const txt = (st.messages.expireWarn3Days ||
-                        '⏰ *AVISO DE VENCIMENTO*\n\nSeu produto *{product}* vence em 3 dias ({date}).\n\nRenove para continuar usando!')
+                        '⏰ *AVISO DE VENCIMENTO*\n\nSeu produto *{product}* vence em 3 dias ({date}).\n\nRenove para continuar!')
                         .replace(/{product}/g, p.productName)
                         .replace(/{date}/g, formatDateBR(p.expiresAt));
                     try {
-                        if (refLink) {
-                            await waBridge.sendInteractive(jid, {
-                                body: txt,
-                                buttons: [{ type: 'url', url: refLink, text: '💸 Adicionar Saldo' }]
-                            });
-                        } else {
-                            await waBridge.sendText(jid, txt);
-                        }
+                        if (deepLink) await waBridge.sendInteractive(jid, { body: txt, buttons: [{ type: 'url', url: deepLink, text: '💸 Adicionar Saldo' }] });
+                        else await waBridge.sendText(jid, txt);
                     } catch (e) {}
                 }
 
-                // No dia / expirou
                 if (!p.expiredNotified && p.expiresAt <= now) {
                     p.expiredNotified = true;
                     p.status = 'expirado';
                     db.save();
                     const txt = (st.messages.expireDayText ||
-                        '❌ *SEU ACESSO EXPIROU!*\n\nO produto *{product}* expirou em {date}.\n\nToque abaixo para recarregar e renovar.')
+                        '❌ *SEU ACESSO EXPIROU!*\n\nO produto *{product}* expirou em {date}.\n\nToque abaixo para recarregar.')
                         .replace(/{product}/g, p.productName)
                         .replace(/{date}/g, formatDateBR(p.expiresAt));
                     try {
-                        if (refLink) {
-                            await waBridge.sendInteractive(jid, {
-                                body: txt,
-                                buttons: [{ type: 'url', url: refLink, text: '💸 Adicionar Saldo' }]
-                            });
-                        } else {
-                            await waBridge.sendText(jid, txt);
-                        }
+                        if (deepLink) await waBridge.sendInteractive(jid, { body: txt, buttons: [{ type: 'url', url: deepLink, text: '💸 Adicionar Saldo' }] });
+                        else await waBridge.sendText(jid, txt);
                     } catch (e) {}
                 }
             }
-        } catch (e) {
-            console.error('[EXPIRATION-MONITOR]', e.message);
-        }
-    }, 10 * 60 * 1000); // a cada 10 min
+        } catch (e) { console.error('[EXPIRATION]', e.message); }
+    }, 10 * 60 * 1000);
 }
 
 module.exports = {
-    maskNumber,
-    maskEmail,
-    hashPassword,
-    formatDateBR,
-    generatePurchasesPDF,
-    sendEmailWithCode,
-    sendCredentialsEmail,
-    startExpirationMonitor
+    maskNumber, maskEmail, hashPassword, formatDateBR,
+    generatePurchasesPDF, sendEmailWithCode, sendCredentialsEmail, startExpirationMonitor
 };
