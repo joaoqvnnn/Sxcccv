@@ -52,11 +52,11 @@ process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?
 function cleanNumber(raw) { return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
 function jidOf(input) { const s = String(input || ''); return s.includes('@') ? s : s.replace(/\D/g, '') + '@s.whatsapp.net'; }
 
-// Desembrulha TODOS os envelopes possíveis (deviceSentMessage, ephemeral, viewOnce, etc.)
+// Desembrulha todos os envelopes possíveis
 function unwrapMessage(m) {
     let msg = m;
     let guard = 0;
-    while (msg && guard < 12) {
+    while (msg && guard < 15) {
         guard++;
         if (msg.deviceSentMessage?.message) { msg = msg.deviceSentMessage.message; continue; }
         if (msg.ephemeralMessage?.message) { msg = msg.ephemeralMessage.message; continue; }
@@ -83,26 +83,16 @@ function getBizNode() {
 function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
     const nativeButtons = buttons.map(b => {
         if (b.type === 'url' || b.type === 'cta_url') {
-            return {
-                name: 'cta_url',
-                buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url || b.value, merchant_url: b.url || b.value })
-            };
+            return { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url || b.value, merchant_url: b.url || b.value }) };
         }
         if (b.type === 'copy' || b.type === 'cta_copy') {
-            return {
-                name: 'cta_copy',
-                buttonParamsJson: JSON.stringify({ display_text: b.text, copy_code: b.copyCode || b.value || '' })
-            };
+            return { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: b.text, copy_code: b.copyCode || b.value || '' }) };
         }
-        return {
-            name: 'quick_reply',
-            buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value })
-        };
+        return { name: 'quick_reply', buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value }) };
     });
 
     const msg = proto.Message.InteractiveMessage.create({
-        body: { text: body },
-        footer: { text: footer || '' },
+        body: { text: body }, footer: { text: footer || '' },
         nativeFlowMessage: { buttons: nativeButtons, messageParamsJson: '' }
     });
     if (title) msg.header = { title, hasMediaAttachment: false };
@@ -118,7 +108,6 @@ async function sendWaInteractive(jid, opts) {
     return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
 }
 
-// Extrai ID do botão em TODOS os formatos possíveis
 function extractButtonId(msg) {
     const m = unwrapMessage(msg.message);
     if (!m) return null;
@@ -129,11 +118,6 @@ function extractButtonId(msg) {
 
     if (m.interactiveResponseMessage) {
         const ir = m.interactiveResponseMessage;
-        if (ir.body?.text) {
-            // Alguns clientes mandam o id dentro de body.text
-            const bt = String(ir.body.text).trim();
-            if (bt && /^[a-zA-Z0-9_\-:.]+$/.test(bt)) return bt;
-        }
         const pj = ir.nativeFlowResponseMessage?.paramsJson;
         if (pj) {
             try {
@@ -142,11 +126,13 @@ function extractButtonId(msg) {
                 if (id) return String(id);
             } catch (e) {}
         }
+        // Fallback: body.text pode conter o ID
+        if (ir.body?.text) {
+            const bt = String(ir.body.text).trim();
+            if (bt && /^[a-zA-Z0-9_\-:.]+$/.test(bt)) return bt;
+        }
     }
-
-    // Fallback: quickReplyMessage
     if (m.quickReplyMessage?.text) return String(m.quickReplyMessage.text);
-
     return null;
 }
 
@@ -243,7 +229,7 @@ bot.command('resetuser', async (ctx) => {
     const u = db.getOrCreateUser(num);
     u.emailVerified = false; delete u.email; delete u.passwordHash;
     db.save();
-    await ctx.reply('✅ Usuário resetado. Próximo clique em Ver credenciais vai pedir cadastro.');
+    await ctx.reply('✅ Usuário resetado.');
 });
 
 memberFlow.initMemberFlow({
@@ -254,13 +240,7 @@ memberFlow.initMemberFlow({
     notifyPurchaseInGroup: async () => {}
 });
 
-function isTestCommand(text) {
-    if (!text) return false;
-    const t = text.trim().toLowerCase();
-    if (['oi', 'olá', 'ola', 'menu', 'start', '/start', '/menu', '/conta', '/compras', '/bonus', '/assoc', '/suporte'].includes(t)) return true;
-    return /^\/(pix|cat|p|ver|comprar|confirmar|cancelar|cred|ativar|bonus|ref|converter|suporte)\b/i.test(t);
-}
-
+// ---- HANDLER SEM FILTROS QUE DESCARTAVAM MENSAGEM ----
 async function handleIncomingMessage(msg) {
     const jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast') return;
@@ -274,20 +254,20 @@ async function handleIncomingMessage(msg) {
     const isGroup = jid.endsWith('@g.us');
     const fromMe = !!msg.key.fromMe;
 
-    const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
+    // Extrai texto em qualquer formato
+    let text = '';
+    if (content.conversation) text = content.conversation;
+    else if (content.extendedTextMessage?.text) text = content.extendedTextMessage.text;
+    else if (content.buttonsResponseMessage?.selectedDisplayText) text = content.buttonsResponseMessage.selectedDisplayText;
+    else if (content.templateButtonReplyMessage?.selectedDisplayText) text = content.templateButtonReplyMessage.selectedDisplayText;
+    else if (content.listResponseMessage?.title) text = content.listResponseMessage.title;
+    else if (content.interactiveResponseMessage?.body?.text) text = content.interactiveResponseMessage.body.text;
+    else if (content.quickReplyMessage?.text) text = content.quickReplyMessage.text;
+    text = String(text || '').trim();
 
-    // Extrai ID do botão em TODOS os formatos
     let btnId = extractButtonId(msg);
 
-    // Se veio clique via botão, tenta pegar id do contexto do clique
-    if (!btnId && content.interactiveResponseMessage) {
-        // Fallback: tentar ler body.text quando o cliente manda só o display_text
-        const bt = content.interactiveResponseMessage?.body?.text;
-        if (bt && String(bt).trim()) {
-            btnId = null; // o resolveButtonFromText cuidará
-        }
-    }
-
+    // Descobre número do remetente
     let number = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(msg.key.participant);
     if (!number && isGroup) number = cleanNumber(msg.key.participant);
     if (!number) number = cleanNumber(jid);
@@ -296,27 +276,26 @@ async function handleIncomingMessage(msg) {
 
     const st = ensureP4State(db.getState());
 
-    // LOG de diagnóstico
-    if (btnId || content.interactiveResponseMessage || content.buttonsResponseMessage || content.quickReplyMessage) {
-        console.log(`[CLICK] jid=${jid} fromMe=${fromMe} btnId=${btnId} text="${text.slice(0, 40)}"`);
-    } else if (text && (isTestCommand(text) || !isGroup)) {
-        console.log(`[TEXT] jid=${jid} fromMe=${fromMe} num=${number} text="${text.slice(0, 60)}"`);
-    }
-
-    // Resolve botão por texto (cobre cliques no próprio número e quick_reply citado)
+    // Resolve botão por texto (cobre cliques com quick_reply citado)
     if (!btnId && text) {
         const resolved = memberFlow.resolveButtonFromText(text, st, number);
-        if (resolved) {
-            btnId = resolved;
-            console.log(`[CLICK->RESOLVED] "${text.slice(0, 40)}" => ${btnId}`);
-        }
+        if (resolved) btnId = resolved;
     }
 
-    // Filtros de teste pelo próprio número
+    // LOG DE TUDO que chega (ajuda no diagnóstico)
+    console.log(`[IN] jid=${jid} fromMe=${fromMe} isGroup=${isGroup} num=${number} btnId=${btnId || '-'} text="${text.slice(0, 60)}"`);
+
+    // FILTRO ÚNICO: em grupo, ignora mensagens de outras pessoas (não você)
+    // No privado, processa tudo (inclusive fromMe).
     if (isGroup && !fromMe) return;
-    if (fromMe) {
-        const okTest = isTestCommand(text) || !!btnId;
-        if (!okTest) return;
+
+    // Para fromMe, processa SÓ se for comando, botão, ou texto conhecido
+    // (para não reprocessar textos de avisos do próprio bot).
+    if (fromMe && !isGroup) {
+        const known = btnId ||
+            /^\/|^oi$|^menu$|^start$|^conta$|^compras$|^bonus|^assoc$|^suporte$|^pix\b|^cat\b|^p\s|^ver\b|^comprar\b|^confirmar\b|^cancelar$|^cred\b|^ativar\b/i.test(text) ||
+            memberFlow.resolveButtonFromText(text, st, number);
+        if (!known) return;
     }
 
     const user = db.getOrCreateUser(number, msg.pushName || '');
@@ -324,8 +303,12 @@ async function handleIncomingMessage(msg) {
 
     const normalizedMsg = { ...msg, message: unwrapped };
 
-    try { await memberFlow.handleMemberMessage(normalizedMsg, user, btnId); }
-    catch (e) { console.error('[MEMBER-ERR]', e.message); }
+    try {
+        const handled = await memberFlow.handleMemberMessage(normalizedMsg, user, btnId);
+        if (!handled) console.log(`[IN-NOT-HANDLED] btnId=${btnId || '-'} text="${text.slice(0, 40)}"`);
+    } catch (e) {
+        console.error('[MEMBER-ERR]', e.message, e.stack);
+    }
 }
 
 function clearAuthDir() { try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {} }
@@ -357,11 +340,12 @@ async function connectWhatsApp(phoneNumber = null) {
 
         sock.ev.on('creds.update', saveCreds);
 
+        // Processa TODOS os upserts: notify + append (garante que nada é perdido)
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
-            if (type !== 'notify' && type !== 'append') return;
             for (const msg of messages) {
                 if (!msg.message) continue;
-                try { await handleIncomingMessage(msg); } catch (e) { console.error('[MSG-ERR]', e.message); }
+                try { await handleIncomingMessage(msg); }
+                catch (e) { console.error('[MSG-ERR]', e.message, e.stack); }
             }
         });
 
@@ -426,7 +410,7 @@ function startStockMonitor() {
             const count = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
             const prev = knownStock[p.id];
             if (prev !== undefined && count > prev) {
-                try { await memberFlow.sendStockToChannel(p, count); } catch (e) {}
+                try { await notifyStockInChannel(waBridge, p, count); } catch (e) {}
             }
             knownStock[p.id] = count;
         }
