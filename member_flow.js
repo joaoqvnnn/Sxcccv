@@ -35,45 +35,58 @@ function normText(s) {
         .replace(/[^a-z0-9]/g, '');
 }
 
+// Mapa exato de textos de botão → ID interno
 const DEFAULT_MAP = {
     adicionarsaldo: 'main_pix',
+    adicionarsal: 'main_pix',
     recarregar: 'main_pix',
     pix: 'main_pix',
     assinaturaspremium: 'main_catalog',
+    assinatura: 'main_catalog',
     catalogo: 'main_catalog',
     servicos: 'main_catalog',
     verservicos: 'main_catalog',
+    meuservicos: 'main_catalog',
     minhaconta: 'main_account',
     conta: 'main_account',
     perfil: 'main_account',
     areadeassociado: 'main_associate',
     areadoassociado: 'main_associate',
+    associado: 'main_associate',
     associados: 'main_associate',
+    afiliados: 'main_associate',
     contatodosuporte: 'main_support',
     suporte: 'main_support',
     ajuda: 'main_support',
     menupprincipal: 'main_menu',
     menuprincipal: 'main_menu',
     voltar: 'main_menu',
+    inicio: 'main_menu',
     menu: 'main_menu',
     proximapagina: 'catalog_next',
     proximo: 'catalog_next',
+    proxima: 'catalog_next',
     paginaanterior: 'catalog_prev',
     anterior: 'catalog_prev',
     digitoutrovalor: 'pix_custom',
     outrovalor: 'pix_custom',
+    personalizado: 'pix_custom',
     cancelar: 'cancel_generic',
     comprar: 'prod_buy',
     confirmarcompra: 'prod_confirm',
     confirmar: 'prod_confirm',
+    cancelarcompra: 'cancel_generic',
     vercredenciais: 'prod_creds',
     ativarproduto: 'prod_activate',
+    ativar: 'prod_activate',
     minhascompras: 'account_buys',
     compras: 'account_buys',
     resgatarbonus: 'account_bonus',
     bonus: 'account_bonus',
     copiarlink: 'copy_ref',
     copiarlinkdeindicacao: 'copy_ref',
+    copiar: 'copy_ref',
+    linkdeindicacao: 'copy_ref',
     convertercomissao: 'assoc_convert',
     converter: 'assoc_convert',
     confirmarconversao: 'assoc_convert_yes',
@@ -81,44 +94,36 @@ const DEFAULT_MAP = {
     validarcodigo: 'validate_code_btn',
     aceitoostermos: 'cred_accept_terms',
     aceitostermos: 'cred_accept_terms',
-    aceito: 'cred_accept_terms'
+    aceito: 'cred_accept_terms',
+    comecarcadastro: 'cred_start',
+    comecar: 'cred_start'
 };
 
 function resolveButtonFromText(text, st, userNum) {
     const n = normText(text);
-    if (!n) return null;
+    if (!n || n.length > 40) return null;
 
     // 1) Botões configurados no painel
     const lists = [st.buttons?.main || [], st.buttons?.lock || []];
     for (const list of lists) {
         for (const b of list) {
             const nb = normText(b.text);
-            if (!nb) continue;
-            if (nb === n || n.includes(nb) || nb.includes(n)) {
-                return b.value || b.id || null;
-            }
+            if (nb && nb === n) return b.value || b.id || null;
         }
     }
 
     // 2) Mapa padrão exato
-    if (DEFAULT_MAP[n] !== undefined) return DEFAULT_MAP[n];
+    if (DEFAULT_MAP[n]) return DEFAULT_MAP[n];
 
-    // 3) Mapa padrão parcial
-    for (const k of Object.keys(DEFAULT_MAP)) {
-        if (n === k || n.includes(k) || k.includes(n)) {
-            if (DEFAULT_MAP[k]) return DEFAULT_MAP[k];
-        }
-    }
+    // 3) Valores PIX exatos "PIX R$ 5,00"
+    const mPix = n.match(/pixr(\d+)/);
+    if (mPix) return 'pix_val_' + mPix[1];
 
-    // 4) Nome de produto
+    // 4) Nome exato de produto (apenas se a mensagem for só o nome)
     const allProducts = (st.products || []).filter(p => p.active !== false);
     for (const p of allProducts) {
         if (normText(p.name) === n) return 'prod_view_' + p.id;
     }
-
-    // 5) Valores PIX
-    const mPix = n.match(/pixr(\d+)/);
-    if (mPix) return 'pix_val_' + mPix[1];
 
     return null;
 }
@@ -136,6 +141,7 @@ async function simulateTyping(jid, ms = 3500) {
     } catch (e) { await sleep(ms); }
 }
 
+// Timer global de estados (bônus expirado / PIX personalizado expirado)
 setInterval(async () => {
     const now = Date.now();
     let changed = false;
@@ -158,6 +164,7 @@ setInterval(async () => {
     if (changed) saveState(store);
 }, 3000);
 
+// ============== BLOQUEIO ==============
 async function sendLockMessage(jid, user) {
     const st = ensureP4State(db.getState());
     const dests = (st.destinations || []).filter(d => d.required !== false);
@@ -201,6 +208,7 @@ async function sendUnlockedAndWelcome(jid, user) {
     await sendMainWelcome(jid, user);
 }
 
+// ============== MENU PRINCIPAL ==============
 async function sendMainWelcome(jid, user) {
     const st = ensureP4State(db.getState());
     const body = (st.messages.welcome || '🎉 *BEM-VINDO(A) À {store}!*')
@@ -224,6 +232,7 @@ async function sendMainWelcome(jid, user) {
     catch (e) { await deps.waBridge.sendText(jid, body); }
 }
 
+// ============== PIX ==============
 async function sendPixMenu(jid, user) {
     const st = pixService.ensurePixState(db.getState());
     const buttons = (st.settings.pixPresetValues || []).map(v => ({ id: 'pix_val_' + v, text: '💠 PIX R$ ' + money(v), type: 'reply' }));
@@ -247,6 +256,7 @@ async function askCustomPixValue(jid, user, isRetry = false) {
     } catch (e) { await deps.waBridge.sendText(jid, body); }
 }
 
+// PIX: gera, digita, edita, envia QR+texto UMA vez, envia código sozinho sem botões
 async function startPixFlow(jid, user, amount) {
     const st = pixService.ensurePixState(db.getState());
     const min = Number(st.settings.pixMin || 5);
@@ -270,7 +280,10 @@ async function startPixFlow(jid, user, amount) {
         return;
     }
 
+    // 1) Mensagem "Gerando pagamento"
     const loading = await deps.waBridge.sendText(jid, st.messages.pixGenerating || '⏳ *Gerando pagamento, aguarde...*');
+
+    // 2) Presença "digitando" por 3,5s (real)
     await simulateTyping(jid, 3500);
 
     let res;
@@ -279,9 +292,11 @@ async function startPixFlow(jid, user, amount) {
 
     if (res.pendingExists) {
         const p = res.payment;
-        const pendingText = (st.messages.pixPending || '⚠️ *PAGAMENTO PENDENTE!*').replace(/{txid}/g, p.id).replace(/{amount}/g, money(p.amount));
+        const pendingText = (st.messages.pixPending || '⚠️ *PAGAMENTO PENDENTE!*')
+            .replace(/{txid}/g, p.id).replace(/{amount}/g, money(p.amount));
         try { await deps.getSock().sendMessage(jid, { text: pendingText, edit: loading.key }); }
         catch (e) { await deps.waBridge.sendText(jid, pendingText); }
+        // Código PIX sozinho, sem botões
         await deps.waBridge.sendText(jid, '`' + p.qrCode + '`');
         return;
     }
@@ -293,15 +308,17 @@ async function startPixFlow(jid, user, amount) {
         .replace(/{expiry}/g, pixService.formatExpiry(p.expiresAt))
         .replace(/{expire}/g, String(st.settings.pixExpireMinutes || 30));
 
+    // 3) Edita "Gerando pagamento" para confirmação curta
     try {
         await deps.getSock().sendMessage(jid, {
-            text: '✅ *Pagamento gerado!*\n\nSeu código de pagamento está pronto.',
+            text: '✅ *Pagamento gerado!*',
             edit: loading.key
         });
     } catch (e) {
         await deps.waBridge.sendText(jid, '✅ *Pagamento gerado!*');
     }
 
+    // 4) UMA única mensagem com QR Code + texto completo nos detalhes
     try {
         const qrBuf = await pixService.generateQrBuffer(p.qrCode);
         await deps.waBridge.sendImage(jid, qrBuf, details);
@@ -309,23 +326,14 @@ async function startPixFlow(jid, user, amount) {
         await deps.waBridge.sendText(jid, details);
     }
 
-    const readyMsg = '✅ *Pagamento gerado!*\n\nSeu código de pagamento está pronto. Clique abaixo para copiar.';
-    try {
-        await deps.waBridge.sendInteractive(jid, {
-            body: readyMsg,
-            buttons: [
-                { type: 'copy', text: '📋 Copiar código', copyCode: p.qrCode },
-                { type: 'reply', id: 'main_menu', text: '🏠 Menu Principal' }
-            ]
-        });
-    } catch (e) { await deps.waBridge.sendText(jid, readyMsg); }
-
-    await deps.waBridge.sendText(jid, '🔑 *Código PIX Copia e Cola:*\n\n`' + p.qrCode + '`');
+    // 5) Código PIX sozinho, sem botões e sem texto extra
+    await deps.waBridge.sendText(jid, '`' + p.qrCode + '`');
 
     delete store.states[user.number];
     saveState(store);
 }
 
+// ============== CATÁLOGO ==============
 function getStock(pid) {
     const st = db.getState();
     return (st.inventory || []).filter(i => String(i.productId) === String(pid) && !i.sold).length;
@@ -380,6 +388,7 @@ async function sendCatalog(jid, user, page = 0) {
     }
 }
 
+// ============== PRODUTOS / COMPRA ==============
 async function sendProductDetails(jid, user, pid) {
     const st = db.getState();
     const p = (st.products || []).find(x => String(x.id) === String(pid));
@@ -473,6 +482,7 @@ async function executePurchase(jid, user, pid) {
     await deps.waBridge.sendInteractive(jid, { body, buttons }).catch(() => deps.waBridge.sendText(jid, body));
 }
 
+// ============== NOTIFICAÇÕES CANAL ==============
 async function sendPurchaseToChannel(user, product) {
     const st = ensureP4State(db.getState());
     if (!st.settings.notifyPurchaseEnabled) return;
@@ -512,6 +522,23 @@ async function sendStockToChannel(product, stockCount) {
     } catch (e) {}
 }
 
+// ============== CREDENCIAIS (FORMULÁRIO BONITO) ==============
+function buildFormSummary(flow) {
+    const email = flow.email ? `${flow.email} ✅` : '_pendente_';
+    const pass = flow.password ? '•••••• ✅' : '_pendente_';
+    const confirm = flow.confirmPassword ? '•••••• ✅' : '_pendente_';
+    const terms = flow.termsAccepted ? 'Aceito ✅' : '_pendente_';
+    return (
+        '📋 *FORMULÁRIO DE ATIVAÇÃO*\n' +
+        '━━━━━━━━━━━━━━━━━━\n' +
+        `1️⃣ E-mail: ${email}\n` +
+        `2️⃣ Senha: ${pass}\n` +
+        `3️⃣ Confirmar senha: ${confirm}\n` +
+        `4️⃣ Termos: ${terms}\n` +
+        '━━━━━━━━━━━━━━━━━━'
+    );
+}
+
 async function handleCredentialsClick(jid, user, purchaseId) {
     const st = db.getState();
     const purchase = (st.purchases || []).find(x => String(x.id) === String(purchaseId) && String(x.userId) === String(user.id));
@@ -523,11 +550,45 @@ async function handleCredentialsClick(jid, user, purchaseId) {
         await deliverCredentials(jid, user, purchase);
         return;
     }
+
+    // Tenta Flow nativo se configurado no painel
+    const p4 = ensureP4State(db.getState());
+    const flowId = p4.settings.credentialFlowId;
+    if (flowId) {
+        try {
+            await deps.waBridge.sendInteractive(jid, {
+                body: '🔐 *Ativar credenciais*\n\nCadastre seus dados para receber suas credenciais por e-mail.',
+                buttons: [{ type: 'flow', text: '📝 Preencher formulário', flowId }]
+            });
+            // Fallback após 8s se o usuário não interagir
+            setTimeout(async () => {
+                if (!store.credFlow[user.number]) {
+                    store.credFlow[user.number] = { step: 'email', purchaseId: purchase.id };
+                    saveState(store);
+                    await deps.waBridge.sendText(jid, '📝 *Preencha seus dados:*\n\n' + buildFormSummary(store.credFlow[user.number]) + '\n\n📧 *Digite seu e-mail:*');
+                }
+            }, 8000);
+            return;
+        } catch (e) {}
+    }
+
+    // Fluxo bonito em chat (formulário guiado)
     store.credFlow[user.number] = { step: 'email', purchaseId: purchase.id };
     saveState(store);
-    await deps.waBridge.sendText(jid,
-        '🔐 *Ativar credenciais*\n\nCadastre seus dados para receber suas credenciais por e-mail.\n\n📧 *Digite seu e-mail:*'
-    );
+
+    await deps.waBridge.sendInteractive(jid, {
+        body: '🔐 *Ativar credenciais*\n\nCadastre seus dados para receber suas credenciais por e-mail.\n\nO formulário será preenchido passo a passo.',
+        buttons: [
+            { id: 'cred_start', text: '📝 Começar cadastro', type: 'reply' },
+            { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
+        ]
+    });
+}
+
+async function startCredentialForm(jid, user) {
+    const flow = store.credFlow[user.number];
+    if (!flow) return;
+    await deps.waBridge.sendText(jid, buildFormSummary(flow) + '\n\n📧 *Digite seu e-mail:*');
 }
 
 async function deliverCredentials(jid, user, purchase) {
@@ -549,7 +610,7 @@ async function handleCredFlowText(jid, user, text) {
 
     if (text.toLowerCase() === '/cancelar' || text.toLowerCase() === 'cancelar') {
         delete store.credFlow[user.number]; saveState(store);
-        await deps.waBridge.sendText(jid, '❌ Cancelado.');
+        await deps.waBridge.sendText(jid, '❌ Cadastro cancelado.');
         return true;
     }
 
@@ -560,14 +621,14 @@ async function handleCredFlowText(jid, user, text) {
             return true;
         }
         flow.email = email; flow.step = 'password'; saveState(store);
-        await deps.waBridge.sendText(jid, '🔑 *Cadastre uma senha:*\n\nDigite sua nova senha (mínimo 6 caracteres):');
+        await deps.waBridge.sendText(jid, buildFormSummary(flow) + '\n\n🔑 *Cadastre uma senha (mín. 6 caracteres):*');
         return true;
     }
 
     if (flow.step === 'password') {
-        if (text.length < 6) { await deps.waBridge.sendText(jid, '❌ Senha muito curta (mín 6):'); return true; }
+        if (text.length < 6) { await deps.waBridge.sendText(jid, '❌ Senha muito curta (mín 6). Digite novamente:'); return true; }
         flow.password = text; flow.step = 'confirm_password'; saveState(store);
-        await deps.waBridge.sendText(jid, '🔁 *Repita a senha para confirmar:*');
+        await deps.waBridge.sendText(jid, buildFormSummary(flow) + '\n\n🔁 *Repita a senha para confirmar:*');
         return true;
     }
 
@@ -577,18 +638,18 @@ async function handleCredFlowText(jid, user, text) {
             await deps.waBridge.sendText(jid, '❌ Senhas não coincidem. Digite a senha novamente:');
             return true;
         }
-        flow.step = 'terms'; saveState(store);
+        flow.confirmPassword = text; flow.step = 'terms'; saveState(store);
         const termsUrl = st.settings.termsLink || '';
         if (termsUrl) {
             await deps.waBridge.sendInteractive(jid, {
-                body: '📜 Para prosseguir, aceite os termos.\n\nClique em *Saiba mais* ou envie *ACEITO*:',
+                body: buildFormSummary(flow) + '\n\n📜 Leia e aceite os termos para prosseguir.\n\nClique em *Saiba mais* ou em *Aceito os termos*:',
                 buttons: [
                     { type: 'url', url: termsUrl, text: '📖 Saiba mais' },
                     { id: 'cred_accept_terms', text: '✅ Aceito os termos', type: 'reply' }
                 ]
             });
         } else {
-            await deps.waBridge.sendText(jid, '📜 Envie *ACEITO* para concordar com os termos:');
+            await deps.waBridge.sendText(jid, buildFormSummary(flow) + '\n\n📜 Envie *ACEITO* para concordar com os termos:');
         }
         return true;
     }
@@ -599,13 +660,14 @@ async function handleCredFlowText(jid, user, text) {
             await deps.waBridge.sendText(jid, '❌ Envie *ACEITO* para continuar.');
             return true;
         }
+        flow.termsAccepted = true;
         const code = String(Math.floor(100000 + Math.random() * 900000));
         flow.code = code; flow.codeExpiresAt = Date.now() + 5 * 60 * 1000;
         flow.attempts = 0; flow.step = 'code'; saveState(store);
         try { await sendEmailWithCode(flow.email, code, st.settings.storeName); } catch (e) { console.error('[EMAIL-CODE]', e.message); }
         await deps.waBridge.sendInteractive(jid, {
-            body: '🔐 *Digite o código que enviamos para seu e-mail para confirmar sua identidade.*\n\nO código tem 6 dígitos.',
-            buttons: [{ id: 'validate_code_btn', text: 'Validar código', type: 'reply' }]
+            body: buildFormSummary(flow) + '\n\n🔐 *Digite o código de 6 dígitos que enviamos para seu e-mail:*',
+            buttons: [{ id: 'validate_code_btn', text: '🔢 Informar código', type: 'reply' }]
         });
         return true;
     }
@@ -618,7 +680,7 @@ async function handleCredFlowText(jid, user, text) {
         }
         const clean = text.trim();
         if (!/^\d{6}$/.test(clean)) {
-            await deps.waBridge.sendText(jid, '❌ Código deve ter exatamente 6 números. Digite novamente:');
+            await deps.waBridge.sendText(jid, '❌ O código deve ter exatamente 6 números. Digite novamente:');
             return true;
         }
         if (clean !== flow.code) {
@@ -630,11 +692,12 @@ async function handleCredFlowText(jid, user, text) {
             }
             const left = 3 - flow.attempts;
             await deps.waBridge.sendInteractive(jid, {
-                body: '❌ Código incorreto. Você ainda tem ' + left + ' tentativas.\nToque abaixo e digite o novo código.',
-                buttons: [{ id: 'validate_code_btn', text: 'Validar código', type: 'reply' }]
+                body: `❌ Código incorreto. Você ainda tem ${left} tentativas.\nDigite o novo código:`,
+                buttons: [{ id: 'validate_code_btn', text: '🔢 Tentar novamente', type: 'reply' }]
             });
             return true;
         }
+        // Código correto
         const purchase = (st.purchases || []).find(x => String(x.id) === String(flow.purchaseId));
         user.email = flow.email;
         user.passwordHash = hashPassword(flow.password);
@@ -643,7 +706,7 @@ async function handleCredFlowText(jid, user, text) {
         db.save();
         delete store.credFlow[user.number]; saveState(store);
         await deps.waBridge.sendText(jid,
-            '✅ *E-mail confirmado!*\nSua identidade foi validada com sucesso.\nSuas credenciais foram enviadas para seu e-mail cadastrado.\nE-mail: ' + maskEmail(flow.email)
+            '✅ *E-mail confirmado!*\n\nSua identidade foi validada com sucesso.\nSuas credenciais foram enviadas para seu e-mail cadastrado.\n\n📧 E-mail: ' + maskEmail(flow.email)
         );
         if (purchase) await deliverCredentials(jid, user, purchase);
         return true;
@@ -651,6 +714,7 @@ async function handleCredFlowText(jid, user, text) {
     return false;
 }
 
+// ============== CONTA / PDF / BÔNUS / ASSOCIADOS / SUPORTE ==============
 async function sendAccount(jid, user) {
     const st = db.getState();
     const body = (st.messages.account || '📋 *SUA CONTA*\n👤 {name}\n📱 {number}\n💰 Saldo: R$ {balance}\n💎 Bônus: R$ {bonus}')
@@ -696,13 +760,21 @@ async function sendAssociate(jid, user) {
         await deps.waBridge.sendInteractive(jid, {
             body,
             buttons: [
-                { type: 'copy', text: '🔗 Copiar Link de Indicação', copyCode: refLink },
+                { id: 'copy_ref_' + user.id, text: '🔗 Copiar Link de Indicação', type: 'reply' },
                 { id: 'assoc_convert', text: '💰 Converter Comissão em Saldo', type: 'reply' },
                 { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
             ]
         });
     } catch (e) { await deps.waBridge.sendText(jid, body); }
-    await deps.waBridge.sendText(jid, '🔗 *Seu link exclusivo:*\n\n' + refLink);
+}
+
+async function sendReferralLink(jid, user) {
+    const st = db.getState();
+    const botNum = String(st.settings.botWhatsAppNumber || '').replace(/\D/g, '');
+    const link = botNum
+        ? `https://wa.me/${botNum}?text=${encodeURIComponent('start ref_' + user.id)}`
+        : '';
+    await deps.waBridge.sendText(jid, '🔗 *Seu link exclusivo:*\n\n' + link);
 }
 
 async function askConvertCommission(jid, user) {
@@ -759,7 +831,7 @@ async function sendSupport(jid, user) {
     }).catch(() => deps.waBridge.sendText(jid, body + '\n' + link));
 }
 
-// ============== NORMALIZAÇÃO DE IDs DE BOTÃO ==============
+// ============== NORMALIZAÇÃO DE ID DE BOTÃO ==============
 function normalizeBtnId(id) {
     if (!id) return null;
     const s = String(id).trim();
@@ -774,8 +846,7 @@ function normalizeBtnId(id) {
         btn_menu: 'main_menu',
         btn_back: 'main_menu'
     };
-    if (map[s]) return map[s];
-    return s;
+    return map[s] || s;
 }
 
 // ============== HANDLER PRINCIPAL ==============
@@ -786,14 +857,18 @@ async function handleMemberMessage(msg, user, btnId) {
     const lower = text.toLowerCase();
     const st = ensureP4State(db.getState());
 
-    // Normaliza ID vindo do painel (btn_add_balance -> main_pix)
     btnId = normalizeBtnId(btnId);
 
-    if (!btnId && text) {
+    if (!btnId && text && text.length <= 40) {
         const resolved = resolveButtonFromText(text, st, user.number);
         if (resolved) btnId = normalizeBtnId(resolved);
     }
 
+    // Credenciais
+    if (btnId === 'cred_start') {
+        await startCredentialForm(jid, user);
+        return true;
+    }
     if (btnId === 'cred_accept_terms') return await handleCredFlowText(jid, user, 'ACEITO');
     if (btnId === 'validate_code_btn') {
         if (store.credFlow[user.number]) {
@@ -804,6 +879,7 @@ async function handleMemberMessage(msg, user, btnId) {
     }
     if (store.credFlow[user.number]) return await handleCredFlowText(jid, user, text);
 
+    // Estados (PIX personalizado / bônus)
     const cst = store.states[user.number];
     if (cst && cst.action === 'await_pix_value') {
         if (lower === '/cancelar' || btnId === 'pix_cancel_custom' || normText(text) === 'cancelar') {
@@ -817,7 +893,6 @@ async function handleMemberMessage(msg, user, btnId) {
         await startPixFlow(jid, user, val);
         return true;
     }
-
     if (cst && cst.action === 'await_bonus') {
         if (Date.now() > cst.expiresAt) {
             delete store.states[user.number]; saveState(store);
@@ -843,6 +918,7 @@ async function handleMemberMessage(msg, user, btnId) {
         return true;
     }
 
+    // Verificação de bloqueio
     if (!store.verified[user.number]) {
         const ok = await deps.verifyAllDestinations(deps.getSock(), user.number);
         if (!ok.ok) {
@@ -858,13 +934,12 @@ async function handleMemberMessage(msg, user, btnId) {
         return true;
     }
 
+    // Comandos
     if (['oi', 'menu', '/start', 'start', '/menu'].includes(lower)) { await sendMainWelcome(jid, user); return true; }
     const mPix = lower.match(/^\/pix\s+([\d.,]+)$/);
     if (mPix) { await startPixFlow(jid, user, parseFloat(mPix[1].replace(',', '.'))); return true; }
-
     const mCat = lower.match(/^\/cat\s+(\d+)$/);
     if (mCat) { await sendCatalog(jid, user, Math.max(0, parseInt(mCat[1], 10) - 1)); return true; }
-
     const mP = lower.match(/^\/p\s+(\d+)$/);
     if (mP) {
         const all = (st.products || []).filter(p => p.active !== false);
@@ -873,13 +948,14 @@ async function handleMemberMessage(msg, user, btnId) {
         else await deps.waBridge.sendText(jid, '❌ Produto não encontrado.');
         return true;
     }
-
     if (lower === '/conta') { await sendAccount(jid, user); return true; }
     if (lower === '/compras') { await sendPurchasesPDF(jid, user); return true; }
     if (lower === '/bonus') { await askBonus(jid, user); return true; }
     if (lower === '/assoc') { await sendAssociate(jid, user); return true; }
     if (lower === '/suporte') { await sendSupport(jid, user); return true; }
+    if (lower === '/ref') { await sendReferralLink(jid, user); return true; }
 
+    // Botões
     if (btnId) {
         if (btnId === 'main_menu') { await sendMainWelcome(jid, user); return true; }
         if (btnId === 'main_pix') { await sendPixMenu(jid, user); return true; }
@@ -890,12 +966,6 @@ async function handleMemberMessage(msg, user, btnId) {
             return true;
         }
         if (btnId.startsWith('pix_val_')) { await startPixFlow(jid, user, parseFloat(btnId.replace('pix_val_', ''))); return true; }
-        if (btnId.startsWith('copy_pix_')) {
-            const payId = btnId.replace('copy_pix_', '');
-            const p = (st.payments || []).find(x => String(x.id) === String(payId));
-            if (p) await deps.waBridge.sendText(jid, '`' + p.qrCode + '`');
-            return true;
-        }
         if (btnId === 'main_catalog') { await sendCatalog(jid, user, 0); return true; }
         if (btnId === 'catalog_next') { await sendCatalog(jid, user, (store.lastCatalogPage[user.number] || 0) + 1); return true; }
         if (btnId === 'catalog_prev') { await sendCatalog(jid, user, Math.max(0, (store.lastCatalogPage[user.number] || 0) - 1)); return true; }
