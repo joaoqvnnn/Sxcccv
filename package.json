@@ -1,6 +1,6 @@
 {
   "name": "doguinha-store-bot",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "DOGUINHA STORE - Bot completo Telegram + WhatsApp",
   "main": "index.js",
   "scripts": {
