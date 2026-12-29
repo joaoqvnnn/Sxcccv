@@ -281,29 +281,65 @@ waFlow3.initFlow3({
     ensureP4State
 });
 
+// ---- DETECÇÃO DE COMANDO DE TESTE (ENVIADO PELO PRÓPRIO NÚMERO) ----
+function isTestCommandText(text) {
+    if (!text) return false;
+    const t = text.trim().toLowerCase();
+
+    if (['oi', 'olá', 'ola', 'menu', 'start'].includes(t)) return true;
+
+    // Comandos com barra usados no fluxo do cliente
+    return /^\/(menu|start|pix|cat|p|ver|comprar|confirmar|cancelar|cred|credenciais|ativar|conta|minhaconta|compras|pdf|bonus|assoc|associados|ref|link|converter|confirmar_conv|cancelar_conv|suporte|ajuda|help|teste)\b/i.test(t);
+}
+
 // ---- HANDLER PRINCIPAL DO WHATSAPP ----
 async function handleIncomingMessage(msg) {
-    const jid = msg.key.remoteJid;
-    if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us') || msg.key.fromMe) return;
+    let jid = msg.key.remoteJid;
+    if (!jid || jid === 'status@broadcast') return;
 
     const content = normalizeMessageContent(msg.message);
     if (!content) return;
 
-    const number = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(jid);
-    const user = db.getOrCreateUser(number, msg.pushName || '');
-    user.name = user.name || msg.pushName || ('Cliente ' + number.slice(-4));
+    const isGroup = jid.endsWith('@g.us');
+    const fromMe = !!msg.key.fromMe;
 
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
     const btnId = extractButtonId(msg);
 
-    // ---- Atribuição de deep link / indicação ----
+    // Descobre o número do remetente
+    let number =
+        cleanNumber(msg.key.senderPn) ||
+        cleanNumber(msg.key.remoteJidAlt) ||
+        cleanNumber(msg.key.participant);
+
+    if (!number && isGroup) number = cleanNumber(msg.key.participant);
+    if (!number) number = cleanNumber(jid);
+    if (!number && fromMe) number = cleanNumber(sock?.user?.id);
+    if (!number) return;
+
+    // ---- REGRA DE FILTRO PARA MODO DE TESTE PELO PRÓPRIO NÚMERO ----
+    // - Mensagens recebidas de clientes em grupo são ignoradas.
+    // - Mensagens do próprio bot só são processadas se forem um comando de teste
+    //   (ex.: /menu, menu, oi, /pix 8, /conta, ...) ou clique em botão.
+    if (isGroup && !fromMe) return;
+
+    if (fromMe) {
+        const isTest = isTestCommandText(text);
+        const isOwnButtonClick = !!btnId;
+        if (!isTest && !isOwnButtonClick) return; // evita loop com mensagens automáticas do bot
+    }
+
+    const user = db.getOrCreateUser(number, msg.pushName || '');
+    user.name = user.name || msg.pushName || ('Cliente ' + number.slice(-4));
+
+    // Atribuição de deep link / código de indicação
     let attributed = null;
     if (text && !btnId) {
         try { attributed = attributeIncomingCode(user, text); } catch (e) {}
     }
 
-    // ---- Correção: comandos de deep link ("start promo_x", "ref 123", etc.) ----
-    // Trata como comando de entrada (mostra welcome se verificado, ou bloqueio se não)
+    // Se veio um comando de deep link ("start promo_x", "ref_123", etc.) sem botão,
+    // trata como entrada para mostrar menu/bloqueio.
     let effectiveBtn = btnId;
     if (!effectiveBtn && attributed && text) {
         const tLower = text.toLowerCase().trim();
@@ -527,25 +563,21 @@ app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
     await bot.launch();
     console.log('Bot Telegram + Painéis 1, 2, 3 e 4 iniciados.');
 
-    // Inicia loops automáticos
     pixService.startPixLoop(waBridge.sendText, bot.telegram);
     startCampaignLoop(waBridge);
     startStockMonitor();
     startAutoBackup(bot);
 
-    // Alerta de estoque baixo a cada 10 min
     setInterval(async () => {
         if (!isConnected) return;
         try { await checkLowStock(waBridge, bot); } catch (e) {}
     }, 10 * 60 * 1000);
 
-    // Snapshot inicial do estoque (para não notificar na subida)
     const st = ensureP4State(db.getState());
     for (const p of st.products || []) {
         knownStock[p.id] = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
     }
 
-    // Reconecta WhatsApp se já existe sessão salva
     const credsFile = path.join(AUTH_DIR, 'creds.json');
     if (fs.existsSync(credsFile)) {
         try {
