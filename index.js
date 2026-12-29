@@ -15,19 +15,17 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
-const PDFDocument = require('pdfkit');
 
 const db = require('./db');
 const pixService = require('./pix_service');
-const { registerAdminPanel1, isAdmin } = require('./admin_panel_1');
+const { registerAdminPanel1 } = require('./admin_panel_1');
 const { registerAdminPanel2 } = require('./admin_panel_2');
 const {
     registerAdminPanel3,
     notifyPurchaseInGroup,
     notifyStockInChannel,
     checkAntiflood,
-    startCampaignLoop,
-    ensureP3State
+    startCampaignLoop
 } = require('./admin_panel_3');
 const {
     registerAdminPanel4,
@@ -42,12 +40,17 @@ const {
     startAutoBackup
 } = require('./admin_panel_4');
 
+const waFlow1 = require('./whatsapp_flow_1');
+const waFlow2 = require('./whatsapp_flow_2');
+const waFlow3 = require('./whatsapp_flow_3');
+
 // ---- CONFIGURAÇÕES ----
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
 const PORT = process.env.PORT || 3000;
 const AUTH_DIR = process.env.AUTH_DIR || 'auth_info_baileys';
 
+// ---- ESTADO GLOBAL ----
 let sock = null;
 let isConnected = false;
 let connGeneration = 0;
@@ -56,6 +59,8 @@ let pairingCodeRequested = false;
 let reconnectTimer = null;
 let lastPairingAttempt = 0;
 const PAIRING_COOLDOWN_MS = 10 * 60 * 1000;
+let metadataCache = {};
+const knownStock = {};
 
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN, { handlerTimeout: 15000 });
 bot.catch((err, ctx) => console.error('[TG-ERR]', err?.message || err));
@@ -63,8 +68,10 @@ process.on('uncaughtException', (e) => console.error('[uncaughtException]', e?.m
 process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?.message || r));
 
 // ---- UTILITÁRIOS ----
-function money(v) { return db.fmtMoney(v); }
-function cleanNumber(raw) { return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
+function cleanNumber(raw) {
+    return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+}
+
 function jidOf(input) {
     const s = String(input || '');
     if (s.includes('@')) return s;
@@ -144,6 +151,49 @@ function extractButtonId(msg) {
     return null;
 }
 
+// ---- VERIFICAÇÃO DE MEMBRO EM GRUPO ----
+function participantIds(p) {
+    const set = new Set();
+    if (!p) return set;
+    if (typeof p === 'string') {
+        const s = p.toLowerCase();
+        set.add(s);
+        const n = cleanNumber(s);
+        if (n) set.add(n);
+        return set;
+    }
+    [p.id, p.phoneNumber, p.jid, p.lid].filter(Boolean).forEach(raw => {
+        const s = String(raw).toLowerCase();
+        set.add(s);
+        const n = cleanNumber(s);
+        if (n) set.add(n);
+    });
+    return set;
+}
+
+async function isNumberInGroup(groupJid, number, force = false) {
+    if (!groupJid || !groupJid.endsWith('@g.us')) return false;
+    const cached = metadataCache[groupJid];
+    let participants = null;
+    if (!force && cached && Date.now() - cached.timestamp < 3000) {
+        participants = cached.participants;
+    } else {
+        try {
+            const meta = await sock.groupMetadata(groupJid);
+            participants = meta?.participants || [];
+            metadataCache[groupJid] = { timestamp: Date.now(), participants };
+        } catch (e) {
+            participants = cached?.participants || [];
+        }
+    }
+    const target = cleanNumber(number);
+    return (participants || []).some(p => {
+        const ids = participantIds(p);
+        for (const id of ids) if (cleanNumber(id) === target) return true;
+        return false;
+    });
+}
+
 // ---- WABRIDGE ----
 const waBridge = {
     getStatus: () => ({ connected: isConnected, id: sock?.user?.id || null }),
@@ -197,468 +247,41 @@ registerAdminPanel2(bot, waBridge);
 registerAdminPanel3(bot, waBridge);
 registerAdminPanel4(bot, waBridge);
 
-// ---- ESTADOS DO CLIENTE ----
-const customerStates = {};
-const pendingLocks = {};
-const verifiedUsers = {};
-let metadataCache = {};
-const knownStock = {};
+// ---- INICIALIZA OS FLUXOS DO CLIENTE ----
+waFlow1.initFlow1({
+    db,
+    pixService,
+    waBridge,
+    ensureP4State,
+    verifyAllDestinations,
+    markNewsletterDestinationsManualVerified,
+    checkAntiflood,
+    normalizeMessageContent,
+    getSock: () => sock,
+    isNumberInGroup,
+    handleCatalogButton: (btnId, jid, user, msg) => waFlow2.handleCatalogButton(btnId, jid, user, msg),
+    handleAccountButton: (btnId, jid, user, msg) => waFlow3.handleAccountButton(btnId, jid, user, msg)
+});
 
-// ---- VERIFICAÇÃO DE PARTICIPAÇÃO ----
-async function checkMembership(number, force = true) {
-    const st = ensureP4State(db.getState());
+waFlow2.initFlow2({
+    db,
+    waBridge,
+    ensureP4State,
+    normalizeMessageContent,
+    trackDeepLinkPurchase,
+    createSubscriptionForPurchase,
+    notifyPurchaseInGroup
+});
 
-    // 1) Se existem destinos múltiplos no Painel 4, usa eles
-    if (Array.isArray(st.destinations) && st.destinations.some(d => d.required !== false)) {
-        const r = await verifyAllDestinations(sock, number);
-        return { ok: r.ok, inGroup: r.ok, inChannel: r.ok, details: r.details };
-    }
+waFlow3.initFlow3({
+    db,
+    waBridge,
+    normalizeMessageContent,
+    waFlow1,
+    ensureP4State
+});
 
-    // 2) Fallback: groupJid / channelJid do Painel 1
-    const groupJid = st.settings.groupJid;
-    const channelJid = st.settings.channelJid;
-    const hasGroup = !!groupJid;
-    const hasChannel = !!channelJid && channelJid.endsWith('@g.us');
-
-    if (!hasGroup && !channelJid) return { ok: true, inGroup: true, inChannel: true };
-
-    let inGroup = true;
-    if (hasGroup) inGroup = await isNumberInGroup(groupJid, number, force);
-
-    let inChannel = true;
-    if (hasChannel) inChannel = await isNumberInGroup(channelJid, number, force);
-    else if (channelJid && channelJid.endsWith('@newsletter')) inChannel = true;
-
-    return { ok: inGroup && inChannel, inGroup, inChannel };
-}
-
-function participantIds(p) {
-    const set = new Set();
-    if (!p) return set;
-    if (typeof p === 'string') {
-        const s = p.toLowerCase();
-        set.add(s);
-        const n = cleanNumber(s);
-        if (n) set.add(n);
-        return set;
-    }
-    [p.id, p.phoneNumber, p.jid, p.lid].filter(Boolean).forEach(raw => {
-        const s = String(raw).toLowerCase();
-        set.add(s);
-        const n = cleanNumber(s);
-        if (n) set.add(n);
-    });
-    return set;
-}
-
-async function isNumberInGroup(groupJid, number, force = false) {
-    if (!groupJid || !groupJid.endsWith('@g.us')) return false;
-    const cached = metadataCache[groupJid];
-    let participants = null;
-    if (!force && cached && Date.now() - cached.timestamp < 3000) {
-        participants = cached.participants;
-    } else {
-        try {
-            const meta = await sock.groupMetadata(groupJid);
-            participants = meta?.participants || [];
-            metadataCache[groupJid] = { timestamp: Date.now(), participants };
-        } catch (e) {
-            participants = cached?.participants || [];
-        }
-    }
-    const target = cleanNumber(number);
-    return (participants || []).some(p => {
-        const ids = participantIds(p);
-        for (const id of ids) if (cleanNumber(id) === target) return true;
-        return false;
-    });
-}
-
-// ---- MENSAGENS DO CLIENTE ----
-async function sendLockMessage(jid, user) {
-    const st = ensureP4State(db.getState());
-    const dests = (st.destinations || []).filter(d => d.required !== false);
-    let buttons = [];
-
-    if (dests.length) {
-        dests.slice(0, 3).forEach(d => {
-            buttons.push({ id: 'dest_' + d.id, text: d.name, type: 'url', url: d.link });
-        });
-        buttons.push({ id: 'verify_join', text: '✅ Verificar Participação', type: 'reply' });
-    } else {
-        (st.buttons.lock || []).forEach(b => {
-            if (b.type === 'url') {
-                let url = b.value;
-                if (url === 'CHANNEL_LINK') url = st.settings.channelLink;
-                if (url === 'GROUP_LINK') url = st.settings.groupLink;
-                buttons.push({ id: b.id, text: b.text, type: 'url', url });
-            } else {
-                buttons.push({ id: b.value || b.id, text: b.text, type: 'reply' });
-            }
-        });
-    }
-
-    const sent = await sendWaInteractive(jid, {
-        body: (st.messages.lock || '🔒 ACESSO RESTRITO').replace(/{store}/g, st.settings.storeName),
-        footer: st.messages.lockFooter || '',
-        buttons
-    });
-
-    pendingLocks[user.number] = { jid, key: sent?.key, timestamp: Date.now() };
-    delete verifiedUsers[user.number];
-}
-
-async function sendUnlockedAndWelcome(jid, user) {
-    const st = ensureP4State(db.getState());
-    const pending = pendingLocks[user.number];
-    if (pending?.key) {
-        try {
-            await sock.sendMessage(jid, {
-                text: st.messages.unlocked || '✅ ACESSO REALIZADO COM SUCESSO!',
-                edit: pending.key
-            });
-        } catch (e) {}
-        delete pendingLocks[user.number];
-    }
-    verifiedUsers[user.number] = { jid, verifiedAt: Date.now() };
-    await sendMainWelcome(jid, user);
-}
-
-async function sendMainWelcome(jid, user) {
-    const st = ensureP4State(db.getState());
-    const text = (st.messages.welcome || '🎉 BEM-VINDO(A) À {store}!')
-        .replace(/{store}/g, st.settings.storeName)
-        .replace(/{number}/g, user.number)
-        .replace(/{balance}/g, money(user.balance));
-
-    const buttons = (st.buttons.main || []).map(b => ({
-        id: b.value || b.id,
-        text: b.text,
-        type: b.type === 'url' ? 'url' : 'reply',
-        url: b.value
-    }));
-
-    await sendWaInteractive(jid, { body: text, buttons });
-}
-
-async function sendPixMenu(jid, user) {
-    const st = pixService.ensurePixState(db.getState());
-    const buttons = (st.settings.pixPresetValues || []).map(v => ({
-        id: 'pix_val_' + v,
-        text: '💠 PIX R$ ' + money(v),
-        type: 'reply'
-    }));
-    buttons.push({ id: 'pix_custom', text: '💠 Digite outro valor', type: 'reply' });
-    buttons.push({ id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' });
-
-    await sendWaInteractive(jid, {
-        body: st.messages.pixMenu || '💸 MENU DE OPÇÕES DE PIX',
-        buttons
-    });
-}
-
-async function startPixFlow(jid, user, amount) {
-    const st = pixService.ensurePixState(db.getState());
-    const min = Number(st.settings.pixMin || 5);
-    const max = Number(st.settings.pixMax || 500);
-
-    if (isNaN(amount) || amount < min) {
-        await waBridge.sendText(jid, (st.messages.pixLimitMin || '⚠️ Valor abaixo do mínimo: R$ {min}').replace(/{min}/g, money(min)));
-        return;
-    }
-    if (amount > max) {
-        await waBridge.sendText(jid, (st.messages.pixLimitMax || '⚠️ Valor acima do máximo: R$ {max}').replace(/{max}/g, money(max)));
-        return;
-    }
-
-    const loading = await waBridge.sendText(jid, st.messages.pixGenerating || '⏳ Gerando pagamento, aguarde...');
-    const res = await pixService.createPixCharge(user, amount);
-
-    if (res.pendingExists) {
-        const p = res.payment;
-        const txt = (st.messages.pixPending || '⚠️ PAGAMENTO PENDENTE!')
-            .replace(/{txid}/g, p.id)
-            .replace(/{amount}/g, money(p.amount));
-        await sock.sendMessage(jid, { text: txt, edit: loading.key }).catch(() => waBridge.sendText(jid, txt));
-        await sendWaInteractive(jid, {
-            body: '🆔 ID: ' + p.id + '\n💰 Valor: R$ ' + money(p.amount),
-            buttons: [{ id: 'copy_pix_' + p.id, text: '📋 Copiar PIX anterior', type: 'reply' }]
-        });
-        return;
-    }
-
-    const p = res.payment;
-    const details = (st.messages.pixDetails || '💰 PIX R$ {amount}')
-        .replace(/{txid}/g, p.id)
-        .replace(/{amount}/g, money(p.amount))
-        .replace(/{expiry}/g, pixService.formatExpiry(p.expiresAt))
-        .replace(/{expire}/g, String(st.settings.pixExpireMinutes || 30));
-
-    await sock.sendMessage(jid, { text: details, edit: loading.key }).catch(() => waBridge.sendText(jid, details));
-
-    try {
-        const qrBuf = await pixService.generateQrBuffer(p.qrCode);
-        await sock.sendMessage(jid, { image: qrBuf, caption: details });
-    } catch (e) {}
-
-    await sendWaInteractive(jid, {
-        body: '🔑 *Código PIX:*\n`' + p.qrCode + '`',
-        buttons: [
-            { id: 'copy_pix_' + p.id, text: '📋 Copiar código PIX', type: 'reply' },
-            { id: 'main_pix', text: '💸 Menu PIX', type: 'reply' }
-        ]
-    });
-}
-
-async function sendCatalog(jid, user, page = 0) {
-    const st = db.getState();
-    const products = (st.products || []).filter(p => p.active);
-    const perPage = 5;
-    const totalPages = Math.max(1, Math.ceil(products.length / perPage));
-    const safePage = Math.max(0, Math.min(page, totalPages - 1));
-    const slice = products.slice(safePage * perPage, safePage * perPage + perPage);
-
-    let txt = '💎 *ASSINATURAS PREMIUM* (Página ' + (safePage + 1) + '/' + totalPages + ')\n\n';
-    if (!slice.length) txt += 'Nenhum produto disponível no momento.';
-
-    const buttons = [];
-    for (const p of slice) {
-        const stock = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
-        txt += '*' + p.name + '*\n💰 R$ ' + money(p.price) + ' | 📦 Estoque: ' + stock + '\n\n';
-        buttons.push({ id: 'prod_view_' + p.id, text: '🛍️ ' + p.name.slice(0, 18), type: 'reply' });
-    }
-
-    if (safePage > 0) buttons.push({ id: 'catalog_page_' + (safePage - 1), text: '⬅️ Anterior', type: 'reply' });
-    if (safePage < totalPages - 1) buttons.push({ id: 'catalog_page_' + (safePage + 1), text: 'Próxima ➡️', type: 'reply' });
-    buttons.push({ id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' });
-
-    await sendWaInteractive(jid, { body: txt, buttons });
-}
-
-async function sendProductDetails(jid, user, productId) {
-    const st = db.getState();
-    const p = (st.products || []).find(x => String(x.id) === String(productId));
-    if (!p || !p.active) return waBridge.sendText(jid, st.messages.productUnavailable || '❌ Produto indisponível.');
-
-    const stock = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
-    const txt = (st.messages.productDetails || '🛍️ {product}\n💰 R$ {price}\n📦 Estoque: {stock}')
-        .replace(/{product}/g, p.name)
-        .replace(/{price}/g, money(p.price))
-        .replace(/{balance}/g, money(user.balance))
-        .replace(/{stock}/g, String(stock));
-
-    await sendWaInteractive(jid, {
-        body: txt,
-        buttons: [
-            { id: 'prod_buy_' + p.id, text: '🛒 Comprar', type: 'reply' },
-            { id: 'main_pix', text: '💸 Adicionar Saldo', type: 'reply' },
-            { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
-        ]
-    });
-}
-
-async function confirmProductPurchase(jid, user, productId) {
-    const st = db.getState();
-    const p = (st.products || []).find(x => String(x.id) === String(productId));
-    if (!p) return waBridge.sendText(jid, '❌ Produto não encontrado.');
-
-    const stock = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
-    if (stock <= 0) return waBridge.sendText(jid, st.messages.noStock || '❌ Produto sem estoque no momento.');
-
-    if (Number(user.balance) < Number(p.price)) {
-        const txt = (st.messages.insufficientBalance || '❌ SALDO INSUFICIENTE')
-            .replace(/{balance}/g, money(user.balance))
-            .replace(/{price}/g, money(p.price));
-        await sendWaInteractive(jid, {
-            body: txt,
-            buttons: [
-                { id: 'main_pix', text: '💸 Adicionar Saldo', type: 'reply' },
-                { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
-            ]
-        });
-        return;
-    }
-
-    const txt = (st.messages.purchaseConfirm || '🛍️ CONFIRMAÇÃO DO PEDIDO')
-        .replace(/{product}/g, p.name)
-        .replace(/{price}/g, money(p.price))
-        .replace(/{balance}/g, money(user.balance));
-
-    await sendWaInteractive(jid, {
-        body: txt,
-        buttons: [
-            { id: 'prod_confirm_' + p.id, text: '✅ Confirmar compra', type: 'reply' },
-            { id: 'prod_cancel_' + p.id, text: '❌ Cancelar', type: 'reply' }
-        ]
-    });
-}
-
-async function executeProductPurchase(jid, user, productId) {
-    const st = db.getState();
-    const p = (st.products || []).find(x => String(x.id) === String(productId));
-    if (!p) return;
-
-    const freshUser = db.getOrCreateUser(user.id);
-    if (Number(freshUser.balance) < Number(p.price)) {
-        return confirmProductPurchase(jid, freshUser, productId);
-    }
-
-    const invIndex = (st.inventory || []).findIndex(i => String(i.productId) === String(p.id) && !i.sold);
-    if (invIndex === -1) return waBridge.sendText(jid, '❌ Estoque esgotado durante a compra.');
-
-    const invItem = st.inventory[invIndex];
-    invItem.sold = true;
-    invItem.buyerId = freshUser.id;
-    invItem.soldAt = Date.now();
-
-    freshUser.balance = Number((Number(freshUser.balance) - Number(p.price)).toFixed(2));
-
-    const purchase = {
-        id: 'buy_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
-        userId: freshUser.id,
-        productId: p.id,
-        productName: p.name,
-        price: Number(p.price),
-        inventoryId: invItem.id,
-        activationLink: p.activationLink || '',
-        email: invItem.email,
-        password: invItem.password,
-        createdAt: Date.now()
-    };
-    st.purchases.unshift(purchase);
-
-    st.transactions.unshift({
-        id: 'tx_' + Date.now(),
-        userId: freshUser.id,
-        type: 'purchase',
-        amount: p.price,
-        description: 'Compra: ' + p.name,
-        createdAt: Date.now()
-    });
-
-    // Comissão por indicação de compra
-    if (st.settings.referralEnabled && freshUser.referrer) {
-        const refUser = st.users[freshUser.referrer];
-        if (refUser && refUser.id !== freshUser.id) {
-            const pct = Number(st.settings.referralPercent || 10);
-            const commVal = Number((Number(p.price) * (pct / 100)).toFixed(2));
-            if (commVal > 0) {
-                if (!Array.isArray(st.commissions)) st.commissions = [];
-                st.commissions.unshift({
-                    id: 'comm_' + Date.now(),
-                    userId: refUser.id,
-                    amount: commVal,
-                    sourcePurchaseId: purchase.id,
-                    converted: false,
-                    createdAt: Date.now()
-                });
-            }
-        }
-    }
-
-    db.save();
-    db.logAudit('system', 'PURCHASE', freshUser.id + ' comprou ' + p.name + ' por R$ ' + p.price);
-
-    // Painel 4: rastreamento de deep link e assinatura
-    try { trackDeepLinkPurchase(freshUser, purchase); } catch (e) {}
-    try { createSubscriptionForPurchase(freshUser, p, purchase); } catch (e) {}
-
-    const successTxt = (st.messages.purchaseSuccess || '🎉 COMPRA REALIZADA COM SUCESSO!')
-        .replace(/{product}/g, p.name)
-        .replace(/{price}/g, money(p.price))
-        .replace(/{balance}/g, money(freshUser.balance))
-        .replace(/{store}/g, st.settings.storeName);
-
-    const buttons = [];
-    if (p.activationLink) buttons.push({ id: 'prod_activate_' + purchase.id, text: '🔗 Ativar produto', type: 'reply' });
-    buttons.push({ id: 'prod_creds_' + purchase.id, text: '🔐 Ver credenciais', type: 'reply' });
-    buttons.push({ id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' });
-
-    await sendWaInteractive(jid, { body: successTxt, buttons });
-
-    // Notifica no Grupo
-    try { await notifyPurchaseInGroup(waBridge, freshUser, p); } catch (e) {}
-}
-
-// ---- PDF DE COMPRAS ----
-function generatePurchasesPDF(user) {
-    return new Promise((resolve, reject) => {
-        try {
-            const st = db.getState();
-            const buys = (st.purchases || []).filter(p => String(p.userId) === String(user.id));
-            const doc = new PDFDocument({ margin: 40 });
-            const chunks = [];
-            doc.on('data', c => chunks.push(c));
-            doc.on('end', () => resolve(Buffer.concat(chunks)));
-
-            doc.fontSize(18).text(st.settings.storeName + ' — Histórico de Compras', { align: 'center' });
-            doc.moveDown();
-            doc.fontSize(11).text('Usuário: ' + user.name + ' (' + user.number + ')');
-            doc.text('Saldo atual: R$ ' + money(user.balance));
-            doc.text('Data do relatório: ' + new Date().toLocaleString('pt-BR'));
-            doc.moveDown();
-
-            if (!buys.length) {
-                doc.text('Nenhuma compra registrada.');
-            } else {
-                buys.forEach((b, i) => {
-                    doc.fontSize(12).text((i + 1) + '. ' + b.productName + ' — R$ ' + money(b.price));
-                    doc.fontSize(10).text('   Data: ' + new Date(b.createdAt).toLocaleString('pt-BR'));
-                    doc.text('   Status: Entregue');
-                    if (b.email) doc.text('   E-mail: ' + b.email);
-                    if (b.password) doc.text('   Senha: ' + b.password);
-                    doc.moveDown(0.5);
-                });
-            }
-            doc.end();
-        } catch (e) { reject(e); }
-    });
-}
-
-// ---- CONTA / ASSOCIADOS ----
-async function sendAccount(jid, user) {
-    const st = db.getState();
-    const text = (st.messages.account || '📋 SUA CONTA')
-        .replace(/{name}/g, user.name || 'Cliente')
-        .replace(/{tgid}/g, user.telegramId || '-')
-        .replace(/{number}/g, user.number)
-        .replace(/{ref}/g, user.referrer || '-')
-        .replace(/{role}/g, 'Cliente')
-        .replace(/{balance}/g, money(user.balance))
-        .replace(/{bonus}/g, money(user.bonus));
-
-    await sendWaInteractive(jid, {
-        body: text,
-        buttons: [
-            { id: 'account_buys', text: '🛍️ Minhas Compras', type: 'reply' },
-            { id: 'account_bonus', text: '💎 Resgatar Bônus', type: 'reply' },
-            { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
-        ]
-    });
-}
-
-async function sendAssociateArea(jid, user) {
-    const st = ensureP4State(db.getState());
-    const botUser = (st.settings.telegramLink || '').split('/').pop() || 'SEU_BOT';
-    const refLink = 'https://t.me/' + botUser + '?start=ref_' + user.id;
-    const commissions = (st.commissions || []).filter(c => String(c.userId) === String(user.id) && !c.converted);
-    const totalComm = commissions.reduce((a, b) => a + Number(b.amount || 0), 0);
-
-    const text = (st.messages.associate || '🤝 ÁREA DE ASSOCIADOS')
-        .replace(/{link}/g, refLink)
-        .replace(/{commission}/g, money(totalComm));
-
-    await sendWaInteractive(jid, {
-        body: text,
-        buttons: [
-            { id: 'copy_ref_' + user.id, text: '🔗 Copiar Link', type: 'reply' },
-            { id: 'assoc_convert', text: '💰 Converter Comissão', type: 'reply' },
-            { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
-        ]
-    });
-}
-
-// ---- MENSAGENS DO WHATSAPP ----
+// ---- HANDLER PRINCIPAL DO WHATSAPP ----
 async function handleIncomingMessage(msg) {
     const jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us') || msg.key.fromMe) return;
@@ -669,285 +292,43 @@ async function handleIncomingMessage(msg) {
     const number = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(jid);
     const user = db.getOrCreateUser(number, msg.pushName || '');
     user.name = user.name || msg.pushName || ('Cliente ' + number.slice(-4));
-    const st = ensureP4State(db.getState());
 
-    if (user.banned) return;
-
-    if (st.settings.maintenance) {
-        await waBridge.sendText(jid, st.messages.maintenanceText || '🛠️ Estamos em manutenção. Voltamos em breve!');
-        return;
-    }
-
-    const btnId = extractButtonId(msg);
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
-    const lower = text.toLowerCase();
+    const btnId = extractButtonId(msg);
 
-    // Atribuição de deep link / código de indicação
+    // ---- Atribuição de deep link / indicação ----
+    let attributed = null;
     if (text && !btnId) {
-        try { attributeIncomingCode(user, text); } catch (e) {}
+        try { attributed = attributeIncomingCode(user, text); } catch (e) {}
     }
 
-    // Antiflood (isenta /pix e estados solicitados pelo bot)
-    const inState = !!customerStates[number];
-    const isLegit = lower.startsWith('/pix') || inState;
-    const fl = checkAntiflood(number, isLegit);
-    if (fl.blocked) {
-        const msgFlood = (st.messages.floodBlock || '🚫 ACESSO TEMPORARIAMENTE BLOQUEADO\n⏳ Tente novamente em: {time}')
-            .replace(/{time}/g, fl.remaining);
-        await waBridge.sendText(jid, msgFlood);
-        return;
-    }
-
-    // Verificação de participação
-    const needsCheck = !verifiedUsers[number] || !!pendingLocks[number];
-    const shouldCheckNow = needsCheck || btnId === 'verify_join' || ['oi', 'menu', '/start', 'start'].includes(lower);
-
-    if (shouldCheckNow) {
-        const status = await checkMembership(number, true);
-        if (!status.ok) {
-            if (btnId === 'verify_join' || !pendingLocks[number] || Date.now() - pendingLocks[number].timestamp > 20000) {
-                await sendLockMessage(jid, user);
-            }
-            return;
-        } else {
-            if (!verifiedUsers[number] || pendingLocks[number]) {
-                await sendUnlockedAndWelcome(jid, user);
-                return;
-            }
+    // ---- Correção: comandos de deep link ("start promo_x", "ref 123", etc.) ----
+    // Trata como comando de entrada (mostra welcome se verificado, ou bloqueio se não)
+    let effectiveBtn = btnId;
+    if (!effectiveBtn && attributed && text) {
+        const tLower = text.toLowerCase().trim();
+        if (/^(?:start|ref|promo|buy|camp|link)[_\s-]?[a-z0-9_-]{2,}$/i.test(tLower)) {
+            effectiveBtn = 'main_menu';
         }
     }
 
-    // BOTÕES
-    if (btnId) {
-        if (btnId === 'verify_join') {
-            markNewsletterDestinationsManualVerified(number);
-            const status = await checkMembership(number, true);
-            if (status.ok) await sendUnlockedAndWelcome(jid, user);
-            else await sendLockMessage(jid, user);
-            return;
-        }
-        if (btnId === 'main_menu' || btnId === 'main_back') {
-            await sendMainWelcome(jid, user);
-            return;
-        }
-        if (btnId === 'main_pix' || btnId === 'btn_add_balance') {
-            await sendPixMenu(jid, user);
-            return;
-        }
-        if (btnId === 'pix_custom') {
-            customerStates[number] = { action: 'await_pix_value', expiresAt: Date.now() + 80000 };
-            const ask = (st.messages.pixCustomAsk || '💰 Informe o valor entre R$ {min} e R$ {max}')
-                .replace(/{min}/g, money(st.settings.pixMin))
-                .replace(/{max}/g, money(st.settings.pixMax));
-            await sendWaInteractive(jid, {
-                body: ask,
-                buttons: [{ id: 'pix_cancel_custom', text: '❌ Cancelar', type: 'reply' }]
-            });
-            return;
-        }
-        if (btnId === 'pix_cancel_custom') {
-            delete customerStates[number];
-            await waBridge.sendText(jid, st.messages.pixCancel || '❌ RECARGA CANCELADA!');
-            return;
-        }
-        if (btnId.startsWith('pix_val_')) {
-            const val = parseFloat(btnId.replace('pix_val_', ''));
-            await startPixFlow(jid, user, val);
-            return;
-        }
-        if (btnId.startsWith('copy_pix_')) {
-            const payId = btnId.replace('copy_pix_', '');
-            const p = (st.payments || []).find(x => String(x.id) === String(payId));
-            if (p) await waBridge.sendText(jid, '`' + p.qrCode + '`');
-            return;
-        }
-        if (btnId === 'main_catalog' || btnId === 'btn_catalog') {
-            await sendCatalog(jid, user, 0);
-            return;
-        }
-        if (btnId.startsWith('catalog_page_')) {
-            const page = parseInt(btnId.replace('catalog_page_', ''), 10) || 0;
-            await sendCatalog(jid, user, page);
-            return;
-        }
-        if (btnId.startsWith('prod_view_')) {
-            await sendProductDetails(jid, user, btnId.replace('prod_view_', ''));
-            return;
-        }
-        if (btnId.startsWith('prod_buy_')) {
-            await confirmProductPurchase(jid, user, btnId.replace('prod_buy_', ''));
-            return;
-        }
-        if (btnId.startsWith('prod_cancel_')) {
-            await waBridge.sendText(jid, (st.messages.purchaseCancel || '❌ COMPRA CANCELADA!').replace(/{balance}/g, money(user.balance)));
-            await sendMainWelcome(jid, user);
-            return;
-        }
-        if (btnId.startsWith('prod_confirm_')) {
-            await executeProductPurchase(jid, user, btnId.replace('prod_confirm_', ''));
-            return;
-        }
-        if (btnId.startsWith('prod_activate_')) {
-            const buyId = btnId.replace('prod_activate_', '');
-            const b = (st.purchases || []).find(x => String(x.id) === String(buyId) && String(x.userId) === String(user.id));
-            if (b?.activationLink) {
-                await sendWaInteractive(jid, {
-                    body: '🔗 *Ativar ' + b.productName + '*\n\nClique no botão abaixo:',
-                    buttons: [{ id: 'open_' + b.id, text: '🔗 Abrir Ativação', type: 'url', url: b.activationLink }]
-                });
-            } else {
-                await waBridge.sendText(jid, '❌ Link de ativação indisponível.');
-            }
-            return;
-        }
-        if (btnId.startsWith('prod_creds_')) {
-            const buyId = btnId.replace('prod_creds_', '');
-            const b = (st.purchases || []).find(x => String(x.id) === String(buyId) && String(x.userId) === String(user.id));
-            if (b) {
-                const txt = (st.messages.credentials || '🔐 CREDENCIAIS DO PRODUTO\n📦 {product}\n📧 {email}\n🔑 {pass}')
-                    .replace(/{product}/g, b.productName)
-                    .replace(/{email}/g, b.email || '-')
-                    .replace(/{pass}/g, b.password || '-');
-                await waBridge.sendText(jid, txt);
-            }
-            return;
-        }
-        if (btnId === 'main_account' || btnId === 'btn_account') {
-            await sendAccount(jid, user);
-            return;
-        }
-        if (btnId === 'account_buys') {
-            try {
-                const pdf = await generatePurchasesPDF(user);
-                await waBridge.sendDocument(jid, pdf, 'compras_' + user.number + '.pdf', 'application/pdf', '🛍️ Histórico de Compras');
-            } catch (e) {
-                await waBridge.sendText(jid, '❌ Erro ao gerar PDF.');
-            }
-            return;
-        }
-        if (btnId === 'account_bonus') {
-            const timeout = Number(st.settings.bonusTimeoutSeconds || 80);
-            customerStates[number] = { action: 'await_bonus_value', expiresAt: Date.now() + timeout * 1000 };
-            await sendWaInteractive(jid, {
-                body: '💎 *RESGATAR BÔNUS*\n\n⏳ Você possui R$ ' + money(user.bonus) + ' em bônus.\nInforme a quantidade que deseja converter em saldo.\n\nVocê tem ' + timeout + ' segundos para responder.',
-                buttons: [{ id: 'bonus_cancel', text: '❌ Cancelar', type: 'reply' }]
-            });
-            return;
-        }
-        if (btnId === 'bonus_cancel') {
-            delete customerStates[number];
-            await waBridge.sendText(jid, '❌ Resgate cancelado. Bônus atual: R$ ' + money(user.bonus));
-            return;
-        }
-        if (btnId === 'main_associate' || btnId === 'btn_associate') {
-            await sendAssociateArea(jid, user);
-            return;
-        }
-        if (btnId.startsWith('copy_ref_')) {
-            const botUser = (st.settings.telegramLink || '').split('/').pop() || 'SEU_BOT';
-            await waBridge.sendText(jid, '🔗 Seu link de indicação:\nhttps://t.me/' + botUser + '?start=ref_' + user.id);
-            return;
-        }
-        if (btnId === 'assoc_convert') {
-            const commissions = (st.commissions || []).filter(c => String(c.userId) === String(user.id) && !c.converted);
-            const total = commissions.reduce((a, b) => a + Number(b.amount || 0), 0);
-            if (total <= 0) return waBridge.sendText(jid, '💵 Você não possui comissões disponíveis.');
-            await sendWaInteractive(jid, {
-                body: '💰 *CONVERSÃO DE COMISSÕES*\n\nDeseja converter R$ ' + money(total) + ' em saldo?',
-                buttons: [
-                    { id: 'assoc_convert_yes', text: '✅ Confirmar', type: 'reply' },
-                    { id: 'assoc_convert_no', text: '❌ Cancelar', type: 'reply' }
-                ]
-            });
-            return;
-        }
-        if (btnId === 'assoc_convert_no') {
-            await waBridge.sendText(jid, '❌ Conversão cancelada.');
-            return;
-        }
-        if (btnId === 'assoc_convert_yes') {
-            const commissions = (st.commissions || []).filter(c => String(c.userId) === String(user.id) && !c.converted);
-            const total = commissions.reduce((a, b) => a + Number(b.amount || 0), 0);
-            if (total <= 0) return waBridge.sendText(jid, '💵 Nenhuma comissão disponível.');
-            commissions.forEach(c => { c.converted = true; c.convertedAt = Date.now(); });
-            const before = Number(user.balance);
-            user.balance = Number((before + total).toFixed(2));
-            db.save();
-            db.logAudit('system', 'CONVERT_COMMISSION', user.id + ' R$ ' + total);
-            await waBridge.sendText(jid,
-                '🎉 *SALDO CONVERTIDO COM SUCESSO!*\n\n💰 Valor convertido: R$ ' + money(total) +
-                '\n👛 Saldo anterior: R$ ' + money(before) +
-                '\n💳 Saldo atual: R$ ' + money(user.balance)
-            );
-            return;
-        }
-        if (btnId === 'main_support' || btnId === 'btn_support') {
-            await sendWaInteractive(jid, {
-                body: st.messages.supportText || '🆘 CENTRAL DE ATENDIMENTO',
-                buttons: [{ id: 'open_support', text: '💬 Falar com Suporte', type: 'url', url: st.settings.supportLink || 'https://t.me/suporte' }]
-            });
-            return;
-        }
-        if (btnId === 'main_premium' || btnId === 'btn_premium') {
-            await sendCatalog(jid, user, 0);
-            return;
-        }
-        return;
-    }
+    // 1) Bloqueio / Menu Principal / PIX
+    try {
+        const handled1 = await waFlow1.handleFlow1Message(msg, user, effectiveBtn);
+        if (handled1) return;
+    } catch (e) { console.error('[FLOW1-ERR]', e.message); }
 
-    // COMANDOS DE TEXTO
-    if (['oi', 'olá', 'ola', 'menu', '/menu', '/start', 'start'].includes(lower)) {
-        await sendMainWelcome(jid, user);
-        return;
-    }
+    // 2) Catálogo / Produtos / Compra / Credenciais / Ativação
+    try {
+        const handled2 = await waFlow2.handleFlow2Message(msg, user, effectiveBtn);
+        if (handled2) return;
+    } catch (e) { console.error('[FLOW2-ERR]', e.message); }
 
-    const pixMatch = lower.match(/^\/pix\s+([\d.,]+)$/i);
-    if (pixMatch) {
-        const amount = parseFloat(pixMatch[1].replace(',', '.'));
-        await startPixFlow(jid, user, amount);
-        return;
-    }
-
-    // ESTADOS AGUARDANDO RESPOSTA
-    const cst = customerStates[number];
-    if (cst) {
-        if (cst.expiresAt && Date.now() > cst.expiresAt) {
-            delete customerStates[number];
-            const expired = (cst.action === 'await_bonus_value'
-                ? (st.messages.bonusExpired || '⏰ SOLICITAÇÃO EXPIRADA!\n💎 Seus bônus continuam disponíveis: R$ {bonus}')
-                : (st.messages.expiredRequest || '⏰ SOLICITAÇÃO EXPIRADA!')
-            ).replace(/{bonus}/g, money(user.bonus));
-            await waBridge.sendText(jid, expired);
-            return;
-        }
-        if (cst.action === 'await_pix_value') {
-            const val = parseFloat(text.replace(',', '.'));
-            if (isNaN(val) || val <= 0) return waBridge.sendText(jid, st.messages.invalidValue || '❌ Valor inválido.');
-            delete customerStates[number];
-            await startPixFlow(jid, user, val);
-            return;
-        }
-        if (cst.action === 'await_bonus_value') {
-            const val = parseFloat(text.replace(',', '.'));
-            if (isNaN(val) || val <= 0) return waBridge.sendText(jid, st.messages.invalidValue || '❌ Valor inválido.');
-            if (val > Number(user.bonus)) {
-                const msg = (st.messages.bonusInsufficient || '⚠️ SALDO INSUFICIENTE!\n💎 Seu bônus atual: R$ {bonus}')
-                    .replace(/{bonus}/g, money(user.bonus));
-                return waBridge.sendText(jid, msg);
-            }
-            delete customerStates[number];
-            const before = Number(user.balance);
-            user.bonus = Number((Number(user.bonus) - val).toFixed(2));
-            user.balance = Number((before + val).toFixed(2));
-            db.save();
-            await waBridge.sendText(jid,
-                '🎉 *BÔNUS CONVERTIDO!*\n\n💰 Valor convertido: R$ ' + money(val) +
-                '\n👛 Saldo anterior: R$ ' + money(before) +
-                '\n💳 Saldo atual: R$ ' + money(user.balance)
-            );
-            return;
-        }
-    }
+    // 3) Conta / PDF / Bônus / Associados / Suporte
+    try {
+        const handled3 = await waFlow3.handleFlow3Message(msg, user, effectiveBtn);
+        if (handled3) return;
+    } catch (e) { console.error('[FLOW3-ERR]', e.message); }
 }
 
 // ---- CONEXÃO WHATSAPP ----
@@ -999,10 +380,10 @@ async function connectWhatsApp(phoneNumber = null) {
             }
         });
 
+        // ---- EVENTO DE ENTRADA/SAÍDA EM GRUPO ----
         sock.ev.on('group-participants.update', async (update) => {
             const { id: groupJid, participants, action } = update;
             delete metadataCache[groupJid];
-            const st = ensureP4State(db.getState());
 
             for (const p of participants || []) {
                 const ids = participantIds(p);
@@ -1013,23 +394,35 @@ async function connectWhatsApp(phoneNumber = null) {
                 }
                 if (!num) continue;
 
+                const targetJid = num + '@s.whatsapp.net';
+                const user = db.getOrCreateUser(num);
+
                 if (action === 'add') {
-                    const status = await checkMembership(num, true);
-                    if (status.ok) {
-                        const targetJid = pendingLocks[num]?.jid || (num + '@s.whatsapp.net');
-                        const user = db.getOrCreateUser(num);
-                        await sendUnlockedAndWelcome(targetJid, user);
+                    const st = ensureP4State(db.getState());
+                    let ok = true;
+                    if (Array.isArray(st.destinations) && st.destinations.some(d => d.required !== false)) {
+                        const r = await verifyAllDestinations(sock, num);
+                        ok = r.ok;
+                    } else if (st.settings.groupJid || st.settings.channelJid) {
+                        const gOk = st.settings.groupJid ? await isNumberInGroup(st.settings.groupJid, num, true) : true;
+                        const cOk = (st.settings.channelJid && st.settings.channelJid.endsWith('@g.us'))
+                            ? await isNumberInGroup(st.settings.channelJid, num, true)
+                            : true;
+                        ok = gOk && cOk;
+                    }
+                    if (ok) {
+                        try { await waFlow1.sendUnlockedAndWelcome(targetJid, user); } catch (e) {}
                     }
                 }
+
                 if (action === 'remove') {
-                    delete verifiedUsers[num];
-                    const targetJid = pendingLocks[num]?.jid || (num + '@s.whatsapp.net');
-                    const user = db.getOrCreateUser(num);
-                    await sendLockMessage(targetJid, user);
+                    try { waFlow1.unmarkVerified(num); } catch (e) {}
+                    try { await waFlow1.sendLockMessage(targetJid, user); } catch (e) {}
                 }
             }
         });
 
+        // ---- CONEXÃO ----
         sock.ev.on('connection.update', async (update) => {
             if (myGen !== connGeneration) return;
             const { connection, lastDisconnect, qr } = update;
@@ -1038,7 +431,8 @@ async function connectWhatsApp(phoneNumber = null) {
                 pairingCodeRequested = true;
                 try {
                     const code = await sock.requestPairingCode(pendingPairNumber);
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID,
+                    await bot.telegram.sendMessage(
+                        ADMIN_CHAT_ID,
                         '🔑 *Código de Pareamento:* `' + code + '`\n\nDigite no WhatsApp em *Aparelhos Conectados > Conectar com número de telefone*',
                         { parse_mode: 'Markdown' }
                     );
@@ -1133,6 +527,7 @@ app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
     await bot.launch();
     console.log('Bot Telegram + Painéis 1, 2, 3 e 4 iniciados.');
 
+    // Inicia loops automáticos
     pixService.startPixLoop(waBridge.sendText, bot.telegram);
     startCampaignLoop(waBridge);
     startStockMonitor();
@@ -1144,12 +539,13 @@ app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
         try { await checkLowStock(waBridge, bot); } catch (e) {}
     }, 10 * 60 * 1000);
 
-    // Snapshot inicial do estoque
+    // Snapshot inicial do estoque (para não notificar na subida)
     const st = ensureP4State(db.getState());
     for (const p of st.products || []) {
         knownStock[p.id] = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
     }
 
+    // Reconecta WhatsApp se já existe sessão salva
     const credsFile = path.join(AUTH_DIR, 'creds.json');
     if (fs.existsSync(credsFile)) {
         try {
