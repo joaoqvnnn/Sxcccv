@@ -1,12 +1,7 @@
 const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    DisconnectReason,
-    Browsers,
-    fetchLatestBaileysVersion,
-    proto,
-    generateWAMessageFromContent,
-    normalizeMessageContent
+    default: makeWASocket, useMultiFileAuthState, DisconnectReason,
+    Browsers, fetchLatestBaileysVersion, proto,
+    generateWAMessageFromContent, normalizeMessageContent
 } = require('@whiskeysockets/baileys');
 
 const { Telegraf } = require('telegraf');
@@ -21,23 +16,13 @@ const pixService = require('./pix_service');
 const { registerAdminPanel1, isAdmin } = require('./admin_panel_1');
 const { registerAdminPanel2 } = require('./admin_panel_2');
 const {
-    registerAdminPanel3,
-    notifyPurchaseInGroup,
-    notifyStockInChannel,
-    checkAntiflood,
-    startCampaignLoop
+    registerAdminPanel3, notifyStockInChannel, checkAntiflood, startCampaignLoop
 } = require('./admin_panel_3');
 const {
-    registerAdminPanel4,
-    ensureP4State,
-    verifyAllDestinations,
-    markNewsletterDestinationsManualVerified,
-    attributeIncomingCode,
-    trackDeepLinkPurchase,
-    createSubscriptionForPurchase,
-    checkLowStock,
-    sendCarouselReal,
-    startAutoBackup
+    registerAdminPanel4, ensureP4State, verifyAllDestinations,
+    markNewsletterDestinationsManualVerified, attributeIncomingCode,
+    trackDeepLinkPurchase, createSubscriptionForPurchase, checkLowStock,
+    sendCarouselReal, startAutoBackup
 } = require('./admin_panel_4');
 
 const memberFlow = require('./member_flow');
@@ -65,45 +50,21 @@ process.on('uncaughtException', (e) => console.error('[uncaughtException]', e?.m
 process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?.message || r));
 
 function cleanNumber(raw) { return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
-function jidOf(input) {
-    const s = String(input || '');
-    if (s.includes('@')) return s;
-    return s.replace(/\D/g, '') + '@s.whatsapp.net';
-}
+function jidOf(input) { const s = String(input || ''); return s.includes('@') ? s : s.replace(/\D/g, '') + '@s.whatsapp.net'; }
 
 function getBizNode() {
-    return {
-        tag: 'biz',
-        attrs: {},
-        content: [{
-            tag: 'interactive',
-            attrs: { type: 'native_flow', v: '1' },
-            content: [{ tag: 'native_flow', attrs: { name: 'mixed', v: '9' } }]
-        }]
-    };
+    return { tag: 'biz', attrs: {}, content: [{ tag: 'interactive', attrs: { type: 'native_flow', v: '1' }, content: [{ tag: 'native_flow', attrs: { name: 'mixed', v: '9' } }] }] };
 }
 
 function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
     const nativeButtons = buttons.map(b => {
         if (b.type === 'url' || b.type === 'cta_url') {
-            return {
-                name: 'cta_url',
-                buttonParamsJson: JSON.stringify({
-                    display_text: b.text,
-                    url: b.url || b.value,
-                    merchant_url: b.url || b.value
-                })
-            };
+            return { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url || b.value, merchant_url: b.url || b.value }) };
         }
-        return {
-            name: 'quick_reply',
-            buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value })
-        };
+        return { name: 'quick_reply', buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value }) };
     });
-
     const msg = proto.Message.InteractiveMessage.create({
-        body: { text: body },
-        footer: { text: footer || '' },
+        body: { text: body }, footer: { text: footer || '' },
         nativeFlowMessage: { buttons: nativeButtons, messageParamsJson: '' }
     });
     if (title) msg.header = { title, hasMediaAttachment: false };
@@ -115,47 +76,29 @@ async function sendWaInteractive(jid, opts) {
     const interactiveMessage = buildInteractive(opts);
     const msg = generateWAMessageFromContent(jid, { interactiveMessage }, { userJid: sock.user.id });
     if (msg.message?.interactiveMessage) msg.message.interactiveMessage.messageVersion = 1;
-    await sock.relayMessage(jid, msg.message, {
-        messageId: msg.key.id,
-        additionalNodes: [getBizNode()]
-    });
+    await sock.relayMessage(jid, msg.message, { messageId: msg.key.id, additionalNodes: [getBizNode()] });
     return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
 }
 
 function extractButtonId(msg) {
-    let m = msg.message;
-    if (!m) return null;
+    let m = msg.message; if (!m) return null;
     if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
     if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
     if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
-
     if (m.buttonsResponseMessage?.selectedButtonId) return m.buttonsResponseMessage.selectedButtonId;
     if (m.templateButtonReplyMessage?.selectedId) return m.templateButtonReplyMessage.selectedId;
     if (m.listResponseMessage?.singleSelectReply?.selectedRowId) return m.listResponseMessage.singleSelectReply.selectedRowId;
     if (m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
-        try {
-            const p = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
-            return p.id || p.selected_id || p.buttonId || null;
-        } catch (e) {}
+        try { const p = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson); return p.id || p.selected_id || p.buttonId || null; } catch (e) {}
     }
     return null;
 }
 
 function participantIds(p) {
-    const set = new Set();
-    if (!p) return set;
-    if (typeof p === 'string') {
-        const s = p.toLowerCase();
-        set.add(s);
-        const n = cleanNumber(s);
-        if (n) set.add(n);
-        return set;
-    }
+    const set = new Set(); if (!p) return set;
+    if (typeof p === 'string') { const s = p.toLowerCase(); set.add(s); const n = cleanNumber(s); if (n) set.add(n); return set; }
     [p.id, p.phoneNumber, p.jid, p.lid].filter(Boolean).forEach(raw => {
-        const s = String(raw).toLowerCase();
-        set.add(s);
-        const n = cleanNumber(s);
-        if (n) set.add(n);
+        const s = String(raw).toLowerCase(); set.add(s); const n = cleanNumber(s); if (n) set.add(n);
     });
     return set;
 }
@@ -165,57 +108,23 @@ async function isNumberInGroup(groupJid, number, force = false) {
     const cached = metadataCache[groupJid];
     let participants = null;
     if (!force && cached && Date.now() - cached.timestamp < 3000) participants = cached.participants;
-    else {
-        try {
-            const meta = await sock.groupMetadata(groupJid);
-            participants = meta?.participants || [];
-            metadataCache[groupJid] = { timestamp: Date.now(), participants };
-        } catch (e) { participants = cached?.participants || []; }
-    }
+    else { try { const meta = await sock.groupMetadata(groupJid); participants = meta?.participants || []; metadataCache[groupJid] = { timestamp: Date.now(), participants }; } catch (e) { participants = cached?.participants || []; } }
     const target = cleanNumber(number);
-    return (participants || []).some(p => {
-        const ids = participantIds(p);
-        for (const id of ids) if (cleanNumber(id) === target) return true;
-        return false;
-    });
+    return (participants || []).some(p => { const ids = participantIds(p); for (const id of ids) if (cleanNumber(id) === target) return true; return false; });
 }
 
 const waBridge = {
     getStatus: () => ({ connected: isConnected, id: sock?.user?.id || null }),
-    sendText: async (target, text) => {
-        if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
-        return sock.sendMessage(jidOf(target), { text });
-    },
-    sendImage: async (target, image, caption) => {
-        if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
-        const img = Buffer.isBuffer(image) ? image : { url: image };
-        return sock.sendMessage(jidOf(target), { image: img, caption });
-    },
-    sendDocument: async (target, buffer, filename, mimetype = 'application/pdf', caption = '') => {
-        if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
-        return sock.sendMessage(jidOf(target), { document: buffer, fileName: filename, mimetype, caption });
-    },
-    sendInteractive: async (target, opts) => {
-        if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
-        return sendWaInteractive(jidOf(target), opts);
-    },
-    sendList: async (target, listObj) => {
-        if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
-        return sock.sendMessage(jidOf(target), { list: listObj });
-    },
-    sendCarousel: async (target, carousel) => {
-        await sendCarouselReal(waBridge, target, carousel);
-    },
+    sendText: async (target, text) => { if (!sock || !isConnected) throw new Error('WA desconectado'); return sock.sendMessage(jidOf(target), { text }); },
+    sendImage: async (target, image, caption) => { if (!sock || !isConnected) throw new Error('WA desconectado'); const img = Buffer.isBuffer(image) ? image : { url: image }; return sock.sendMessage(jidOf(target), { image: img, caption }); },
+    sendDocument: async (target, buffer, filename, mimetype = 'application/pdf', caption = '') => { if (!sock || !isConnected) throw new Error('WA desconectado'); return sock.sendMessage(jidOf(target), { document: buffer, fileName: filename, mimetype, caption }); },
+    sendInteractive: async (target, opts) => { if (!sock || !isConnected) throw new Error('WA desconectado'); return sendWaInteractive(jidOf(target), opts); },
+    sendList: async (target, listObj) => { if (!sock || !isConnected) throw new Error('WA desconectado'); return sock.sendMessage(jidOf(target), { list: listObj }); },
+    sendCarousel: async (target, carousel) => { await sendCarouselReal(waBridge, target, carousel); },
     requestPair: async (phone) => {
         const now = Date.now();
-        if (now - lastPairingAttempt < PAIRING_COOLDOWN_MS) {
-            const rem = Math.ceil((PAIRING_COOLDOWN_MS - (now - lastPairingAttempt)) / 60000);
-            await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⏳ Aguarde ' + rem + ' min.');
-            return;
-        }
-        lastPairingAttempt = now;
-        await closeSocket();
-        clearAuthDir();
+        if (now - lastPairingAttempt < PAIRING_COOLDOWN_MS) { const rem = Math.ceil((PAIRING_COOLDOWN_MS - (now - lastPairingAttempt)) / 60000); await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⏳ Aguarde ' + rem + ' min.'); return; }
+        lastPairingAttempt = now; await closeSocket(); clearAuthDir();
         pendingPairNumber = String(phone).replace(/\D/g, '');
         await connectWhatsApp(pendingPairNumber);
     },
@@ -227,7 +136,7 @@ registerAdminPanel2(bot, waBridge);
 registerAdminPanel3(bot, waBridge);
 registerAdminPanel4(bot, waBridge);
 
-// Comandos administrativos extras para PDF, SMTP, Termos
+// Comandos administrativos extras
 bot.command('setpdf', async (ctx) => {
     if (!isAdmin(ctx)) return;
     const args = ctx.message.text.replace(/^\/setpdf\s*/i, '').split('|').map(s => s.trim());
@@ -243,10 +152,8 @@ bot.command('setsmtp', async (ctx) => {
     const args = ctx.message.text.replace(/^\/setsmtp\s*/i, '').split('|').map(s => s.trim());
     if (args.length < 4) return ctx.reply('Use: /setsmtp host | porta | usuario | senha');
     const st = ensureP4State(db.getState());
-    st.settings.smtpHost = args[0];
-    st.settings.smtpPort = Number(args[1]);
-    st.settings.smtpUser = args[2];
-    st.settings.smtpPass = args[3];
+    st.settings.smtpHost = args[0]; st.settings.smtpPort = Number(args[1]);
+    st.settings.smtpUser = args[2]; st.settings.smtpPass = args[3];
     db.save();
     await ctx.reply('✅ SMTP configurado!');
 });
@@ -255,22 +162,28 @@ bot.command('setterms', async (ctx) => {
     if (!isAdmin(ctx)) return;
     const url = ctx.message.text.replace(/^\/setterms\s*/i, '').trim();
     const st = ensureP4State(db.getState());
-    st.settings.termsLink = url;
+    st.settings.termsLink = url; db.save();
+    await ctx.reply('✅ Termos: ' + url);
+});
+
+bot.command('resetuser', async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const num = ctx.message.text.replace(/^\/resetuser\s*/i, '').replace(/\D/g, '');
+    if (!num) return ctx.reply('Use: /resetuser 5544999999999');
+    const u = db.getOrCreateUser(num);
+    u.emailVerified = false;
+    delete u.email;
+    delete u.passwordHash;
     db.save();
-    await ctx.reply('✅ Link dos termos atualizado: ' + url);
+    await ctx.reply('✅ Usuário resetado. Próximo clique em Ver credenciais vai pedir cadastro de novo.');
 });
 
 memberFlow.initMemberFlow({
-    db,
-    pixService,
-    waBridge,
-    ensureP4State,
-    verifyAllDestinations,
-    markNewsletterDestinationsManualVerified,
-    checkAntiflood,
-    normalizeMessageContent,
+    db, pixService, waBridge,
+    ensureP4State, verifyAllDestinations, markNewsletterDestinationsManualVerified,
+    checkAntiflood, normalizeMessageContent,
     getSock: () => sock,
-    notifyPurchaseInGroup
+    notifyPurchaseInGroup: async () => {}
 });
 
 function isTestCommand(text) {
@@ -298,18 +211,13 @@ async function handleIncomingMessage(msg) {
     if (!number) return;
 
     if (isGroup && !fromMe) return;
-    if (fromMe) {
-        if (!isTestCommand(text) && !btnId) return;
-    }
+    if (fromMe) { if (!isTestCommand(text) && !btnId) return; }
 
     const user = db.getOrCreateUser(number, msg.pushName || '');
     if (text && !btnId) { try { attributeIncomingCode(user, text); } catch (e) {} }
 
-    try {
-        await memberFlow.handleMemberMessage(msg, user, btnId);
-    } catch (e) {
-        console.error('[MEMBER-ERR]', e.message);
-    }
+    try { await memberFlow.handleMemberMessage(msg, user, btnId); }
+    catch (e) { console.error('[MEMBER-ERR]', e.message); }
 }
 
 function clearAuthDir() { try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {} }
@@ -318,8 +226,7 @@ async function closeSocket() {
     connGeneration++;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (sock) { try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {} sock = null; }
-    isConnected = false;
-    pairingCodeRequested = false;
+    isConnected = false; pairingCodeRequested = false;
 }
 
 async function connectWhatsApp(phoneNumber = null) {
@@ -346,8 +253,7 @@ async function connectWhatsApp(phoneNumber = null) {
             if (type !== 'notify' && type !== 'append') return;
             for (const msg of messages) {
                 if (!msg.message) continue;
-                try { await handleIncomingMessage(msg); }
-                catch (e) { console.error('[MSG-ERR]', e.message); }
+                try { await handleIncomingMessage(msg); } catch (e) { console.error('[MSG-ERR]', e.message); }
             }
         });
 
@@ -378,10 +284,10 @@ async function connectWhatsApp(phoneNumber = null) {
                 pairingCodeRequested = true;
                 try {
                     const code = await sock.requestPairingCode(pendingPairNumber);
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '🔑 *Código de Pareamento:* `' + code + '`', { parse_mode: 'Markdown' });
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '🔑 *Código:* `' + code + '`', { parse_mode: 'Markdown' });
                 } catch (err) {
                     pairingCodeRequested = false;
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Erro código: ' + err.message);
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Erro: ' + err.message);
                 }
             }
             if (connection === 'open') {
@@ -401,9 +307,7 @@ async function connectWhatsApp(phoneNumber = null) {
                 }
             }
         });
-    } catch (err) {
-        console.error('Erro connectWhatsApp:', err);
-    }
+    } catch (err) { console.error('Erro connect:', err); }
 }
 
 function startStockMonitor() {
@@ -432,7 +336,7 @@ app.post('/webhook/mercadopago', async (req, res) => {
         const secret = st.settings.webhookSecret || '';
         if (secret) {
             const provided = req.query.secret || req.body?.secret || req.headers['x-webhook-secret'];
-            if (String(provided || '') !== String(secret)) return res.status(401).json({ error: 'invalid secret' });
+            if (String(provided || '') !== String(secret)) return res.status(401).json({ error: 'invalid' });
         }
         const paymentId = req.body?.data?.id || req.query?.['data.id'] || req.body?.id;
         if (paymentId && st.settings.pixToken) {
@@ -441,7 +345,24 @@ app.post('/webhook/mercadopago', async (req, res) => {
                 const r = await axios.get('https://api.mercadopago.com/v1/payments/' + paymentId, {
                     headers: { Authorization: 'Bearer ' + st.settings.pixToken }, timeout: 10000
                 });
-                if (r.data?.status === 'approved') await pixService.approvePayment(paymentId, waBridge.sendText, bot.telegram);
+                if (r.data?.status === 'approved') {
+                    await pixService.approvePayment(paymentId, async (num, text) => {
+                        // Adiciona botão de deep link
+                        const st2 = ensureP4State(db.getState());
+                        const botNum = String(st2.settings.botWhatsAppNumber || '').replace(/\D/g, '');
+                        if (botNum) {
+                            const link = `https://wa.me/${botNum}?text=${encodeURIComponent('/pix')}`;
+                            try {
+                                await waBridge.sendInteractive(`${num}@s.whatsapp.net`, {
+                                    body: text,
+                                    buttons: [{ type: 'url', url: link, text: '💸 Adicionar mais saldo' }]
+                                });
+                                return;
+                            } catch (e) {}
+                        }
+                        await waBridge.sendText(num, text);
+                    }, bot.telegram);
+                }
             }
         }
         res.sendStatus(200);
@@ -468,10 +389,7 @@ app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
 
     const credsFile = path.join(AUTH_DIR, 'creds.json');
     if (fs.existsSync(credsFile)) {
-        try {
-            const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
-            if (creds.registered) await connectWhatsApp(null);
-        } catch (e) {}
+        try { const creds = JSON.parse(fs.readFileSync(credsFile, 'utf8')); if (creds.registered) await connectWhatsApp(null); } catch (e) {}
     }
 })();
 
