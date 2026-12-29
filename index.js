@@ -40,9 +40,8 @@ const {
     startAutoBackup
 } = require('./admin_panel_4');
 
-const waFlow1 = require('./whatsapp_flow_1');
-const waFlow2 = require('./whatsapp_flow_2');
-const waFlow3 = require('./whatsapp_flow_3');
+const memberFlow = require('./member_flow');
+const { startExpirationMonitor, maskNumber } = require('./member_services');
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || '');
@@ -165,16 +164,13 @@ async function isNumberInGroup(groupJid, number, force = false) {
     if (!groupJid || !groupJid.endsWith('@g.us')) return false;
     const cached = metadataCache[groupJid];
     let participants = null;
-    if (!force && cached && Date.now() - cached.timestamp < 3000) {
-        participants = cached.participants;
-    } else {
+    if (!force && cached && Date.now() - cached.timestamp < 3000) participants = cached.participants;
+    else {
         try {
             const meta = await sock.groupMetadata(groupJid);
             participants = meta?.participants || [];
             metadataCache[groupJid] = { timestamp: Date.now(), participants };
-        } catch (e) {
-            participants = cached?.participants || [];
-        }
+        } catch (e) { participants = cached?.participants || []; }
     }
     const target = cleanNumber(number);
     return (participants || []).some(p => {
@@ -197,18 +193,12 @@ const waBridge = {
     },
     sendDocument: async (target, buffer, filename, mimetype = 'application/pdf', caption = '') => {
         if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
-        return sock.sendMessage(jidOf(target), {
-            document: buffer,
-            fileName: filename,
-            mimetype,
-            caption
-        });
+        return sock.sendMessage(jidOf(target), { document: buffer, fileName: filename, mimetype, caption });
     },
     sendInteractive: async (target, opts) => {
         if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
         return sendWaInteractive(jidOf(target), opts);
     },
-    // NOVO: envio de List Message nativo
     sendList: async (target, listObj) => {
         if (!sock || !isConnected) throw new Error('WhatsApp desconectado');
         return sock.sendMessage(jidOf(target), { list: listObj });
@@ -220,7 +210,7 @@ const waBridge = {
         const now = Date.now();
         if (now - lastPairingAttempt < PAIRING_COOLDOWN_MS) {
             const rem = Math.ceil((PAIRING_COOLDOWN_MS - (now - lastPairingAttempt)) / 60000);
-            await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⏳ Aguarde ' + rem + ' min antes de tentar parear novamente.');
+            await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⏳ Aguarde ' + rem + ' min.');
             return;
         }
         lastPairingAttempt = now;
@@ -229,10 +219,7 @@ const waBridge = {
         pendingPairNumber = String(phone).replace(/\D/g, '');
         await connectWhatsApp(pendingPairNumber);
     },
-    restart: async () => {
-        await closeSocket();
-        await connectWhatsApp(null);
-    }
+    restart: async () => { await closeSocket(); await connectWhatsApp(null); }
 };
 
 registerAdminPanel1(bot, waBridge);
@@ -240,19 +227,40 @@ registerAdminPanel2(bot, waBridge);
 registerAdminPanel3(bot, waBridge);
 registerAdminPanel4(bot, waBridge);
 
-// Comando rápido de admin para configurar a URL do botão "Copiar Link de Indicação"
-bot.command('setrefcopy', async (ctx) => {
-    if (!isAdmin(ctx)) return ctx.reply('⛔ Acesso negado.');
-    const url = ctx.message.text.replace(/^\/setrefcopy\s*/i, '').trim();
-    if (!url) return ctx.reply('Use: /setrefcopy https://seu-site.com/indicacao');
+// Comandos administrativos extras para PDF, SMTP, Termos
+bot.command('setpdf', async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const args = ctx.message.text.replace(/^\/setpdf\s*/i, '').split('|').map(s => s.trim());
+    if (args.length < 2) return ctx.reply('Use: /setpdf NomeDaLoja | #25D366');
     const st = ensureP4State(db.getState());
-    st.settings.referralCopyUrl = url;
+    st.settings.pdfConfig = { storeName: args[0], accentColor: args[1], color: args[2] || '#000000' };
     db.save();
-    db.logAudit(ctx.from.id, 'SET_REFCOPY', url);
-    await ctx.reply('✅ URL do botão "Copiar Link de Indicação" atualizada para:\n' + url);
+    await ctx.reply('✅ PDF configurado!');
 });
 
-waFlow1.initFlow1({
+bot.command('setsmtp', async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const args = ctx.message.text.replace(/^\/setsmtp\s*/i, '').split('|').map(s => s.trim());
+    if (args.length < 4) return ctx.reply('Use: /setsmtp host | porta | usuario | senha');
+    const st = ensureP4State(db.getState());
+    st.settings.smtpHost = args[0];
+    st.settings.smtpPort = Number(args[1]);
+    st.settings.smtpUser = args[2];
+    st.settings.smtpPass = args[3];
+    db.save();
+    await ctx.reply('✅ SMTP configurado!');
+});
+
+bot.command('setterms', async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    const url = ctx.message.text.replace(/^\/setterms\s*/i, '').trim();
+    const st = ensureP4State(db.getState());
+    st.settings.termsLink = url;
+    db.save();
+    await ctx.reply('✅ Link dos termos atualizado: ' + url);
+});
+
+memberFlow.initMemberFlow({
     db,
     pixService,
     waBridge,
@@ -262,46 +270,24 @@ waFlow1.initFlow1({
     checkAntiflood,
     normalizeMessageContent,
     getSock: () => sock,
-    isNumberInGroup,
-    handleCatalogButton: (btnId, jid, user, msg) => waFlow2.handleCatalogButton(btnId, jid, user, msg),
-    handleAccountButton: (btnId, jid, user, msg) => waFlow3.handleAccountButton(btnId, jid, user, msg)
-});
-
-waFlow2.initFlow2({
-    db,
-    waBridge,
-    ensureP4State,
-    normalizeMessageContent,
-    trackDeepLinkPurchase,
-    createSubscriptionForPurchase,
     notifyPurchaseInGroup
 });
 
-waFlow3.initFlow3({
-    db,
-    waBridge,
-    normalizeMessageContent,
-    waFlow1,
-    ensureP4State
-});
-
-function isTestCommandText(text) {
+function isTestCommand(text) {
     if (!text) return false;
     const t = text.trim().toLowerCase();
-    if (['oi', 'olá', 'ola', 'menu', 'start'].includes(t)) return true;
-    return /^\/(menu|start|pix|cat|p|ver|comprar|confirmar|cancelar|cred|credenciais|ativar|conta|minhaconta|compras|pdf|bonus|assoc|associados|ref|link|converter|confirmar_conv|cancelar_conv|suporte|ajuda|help|teste)\b/i.test(t);
+    if (['oi', 'olá', 'ola', 'menu', 'start', '/start', '/menu'].includes(t)) return true;
+    return /^\/(pix|cat|p|ver|comprar|confirmar|cancelar|cred|ativar|conta|compras|bonus|assoc|suporte)\b/i.test(t);
 }
 
 async function handleIncomingMessage(msg) {
-    let jid = msg.key.remoteJid;
+    const jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast') return;
-
     const content = normalizeMessageContent(msg.message);
     if (!content) return;
 
     const isGroup = jid.endsWith('@g.us');
     const fromMe = !!msg.key.fromMe;
-
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
     const btnId = extractButtonId(msg);
 
@@ -312,43 +298,18 @@ async function handleIncomingMessage(msg) {
     if (!number) return;
 
     if (isGroup && !fromMe) return;
-
     if (fromMe) {
-        const isTest = isTestCommandText(text);
-        const isOwnButtonClick = !!btnId;
-        if (!isTest && !isOwnButtonClick) return;
+        if (!isTestCommand(text) && !btnId) return;
     }
 
     const user = db.getOrCreateUser(number, msg.pushName || '');
-    user.name = user.name || msg.pushName || ('Cliente ' + number.slice(-4));
+    if (text && !btnId) { try { attributeIncomingCode(user, text); } catch (e) {} }
 
-    let attributed = null;
-    if (text && !btnId) {
-        try { attributed = attributeIncomingCode(user, text); } catch (e) {}
+    try {
+        await memberFlow.handleMemberMessage(msg, user, btnId);
+    } catch (e) {
+        console.error('[MEMBER-ERR]', e.message);
     }
-
-    let effectiveBtn = btnId;
-    if (!effectiveBtn && attributed && text) {
-        const tLower = text.toLowerCase().trim();
-        if (/^(?:start|ref|promo|buy|camp|link)[_\s-]?[a-z0-9_-]{2,}$/i.test(tLower)) {
-            effectiveBtn = 'main_menu';
-        }
-    }
-
-    try {
-        const handled1 = await waFlow1.handleFlow1Message(msg, user, effectiveBtn);
-        if (handled1) return;
-    } catch (e) { console.error('[FLOW1-ERR]', e.message); }
-
-    try {
-        const handled2 = await waFlow2.handleFlow2Message(msg, user, effectiveBtn);
-        if (handled2) return;
-    } catch (e) { console.error('[FLOW2-ERR]', e.message); }
-
-    try {
-        const handled3 = await waFlow3.handleFlow3Message(msg, user, effectiveBtn);
-        if (handled3) return;
-    } catch (e) { console.error('[FLOW3-ERR]', e.message); }
 }
 
 function clearAuthDir() { try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch (e) {} }
@@ -356,10 +317,7 @@ function clearAuthDir() { try { fs.rmSync(AUTH_DIR, { recursive: true, force: tr
 async function closeSocket() {
     connGeneration++;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (sock) {
-        try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {}
-        sock = null;
-    }
+    if (sock) { try { sock.ev.removeAllListeners(); sock.end(undefined); } catch (e) {} sock = null; }
     isConnected = false;
     pairingCodeRequested = false;
 }
@@ -375,14 +333,10 @@ async function connectWhatsApp(phoneNumber = null) {
         if (myGen !== connGeneration) return;
 
         sock = makeWASocket({
-            version,
-            auth: state,
-            logger: pino({ level: 'silent' }),
+            version, auth: state, logger: pino({ level: 'silent' }),
             browser: Browsers.ubuntu('Chrome'),
-            connectTimeoutMs: 60000,
-            keepAliveIntervalMs: 25000,
-            defaultQueryTimeoutMs: 60000,
-            syncFullHistory: false,
+            connectTimeoutMs: 60000, keepAliveIntervalMs: 25000,
+            defaultQueryTimeoutMs: 60000, syncFullHistory: false,
             markOnlineOnConnect: false
         });
 
@@ -400,40 +354,19 @@ async function connectWhatsApp(phoneNumber = null) {
         sock.ev.on('group-participants.update', async (update) => {
             const { id: groupJid, participants, action } = update;
             delete metadataCache[groupJid];
-
             for (const p of participants || []) {
                 const ids = participantIds(p);
                 let num = '';
-                for (const id of ids) {
-                    const n = cleanNumber(id);
-                    if (n && n.length >= 10) { num = n; break; }
-                }
+                for (const id of ids) { const n = cleanNumber(id); if (n && n.length >= 10) { num = n; break; } }
                 if (!num) continue;
-
                 const targetJid = num + '@s.whatsapp.net';
                 const user = db.getOrCreateUser(num);
-
                 if (action === 'add') {
-                    const st = ensureP4State(db.getState());
-                    let ok = true;
-                    if (Array.isArray(st.destinations) && st.destinations.some(d => d.required !== false)) {
-                        const r = await verifyAllDestinations(sock, num);
-                        ok = r.ok;
-                    } else if (st.settings.groupJid || st.settings.channelJid) {
-                        const gOk = st.settings.groupJid ? await isNumberInGroup(st.settings.groupJid, num, true) : true;
-                        const cOk = (st.settings.channelJid && st.settings.channelJid.endsWith('@g.us'))
-                            ? await isNumberInGroup(st.settings.channelJid, num, true)
-                            : true;
-                        ok = gOk && cOk;
-                    }
-                    if (ok) {
-                        try { await waFlow1.sendUnlockedAndWelcome(targetJid, user); } catch (e) {}
-                    }
+                    const r = await verifyAllDestinations(sock, num);
+                    if (r.ok) { try { await memberFlow.sendUnlockedAndWelcome(targetJid, user); } catch (e) {} }
                 }
-
                 if (action === 'remove') {
-                    try { waFlow1.unmarkVerified(num); } catch (e) {}
-                    try { await waFlow1.sendLockMessage(targetJid, user); } catch (e) {}
+                    try { await memberFlow.sendLockMessage(targetJid, user); } catch (e) {}
                 }
             }
         });
@@ -441,29 +374,20 @@ async function connectWhatsApp(phoneNumber = null) {
         sock.ev.on('connection.update', async (update) => {
             if (myGen !== connGeneration) return;
             const { connection, lastDisconnect, qr } = update;
-
             if (qr && !pairingCodeRequested && !sock.authState.creds.registered && pendingPairNumber) {
                 pairingCodeRequested = true;
                 try {
                     const code = await sock.requestPairingCode(pendingPairNumber);
-                    await bot.telegram.sendMessage(
-                        ADMIN_CHAT_ID,
-                        '🔑 *Código de Pareamento:* `' + code + '`\n\nDigite no WhatsApp em *Aparelhos Conectados > Conectar com número de telefone*',
-                        { parse_mode: 'Markdown' }
-                    );
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '🔑 *Código de Pareamento:* `' + code + '`', { parse_mode: 'Markdown' });
                 } catch (err) {
                     pairingCodeRequested = false;
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Erro ao gerar código: ' + err.message);
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Erro código: ' + err.message);
                 }
             }
-
             if (connection === 'open') {
-                isConnected = true;
-                pairingCodeRequested = false;
-                pendingPairNumber = null;
+                isConnected = true; pairingCodeRequested = false; pendingPairNumber = null;
                 await bot.telegram.sendMessage(ADMIN_CHAT_ID, '✅ WhatsApp conectado!\nID: ' + (sock.user?.id || ''));
             }
-
             if (connection === 'close') {
                 isConnected = false;
                 const code = lastDisconnect?.error?.output?.statusCode;
@@ -471,7 +395,7 @@ async function connectWhatsApp(phoneNumber = null) {
                     reconnectTimer = setTimeout(() => { if (myGen === connGeneration) connectWhatsApp(null); }, 1500);
                 } else if ([DisconnectReason.loggedOut, 401, 403].includes(code)) {
                     clearAuthDir();
-                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão encerrada. Pareie novamente no painel.');
+                    await bot.telegram.sendMessage(ADMIN_CHAT_ID, '⚠️ Sessão encerrada.');
                 } else {
                     reconnectTimer = setTimeout(() => { if (myGen === connGeneration) connectWhatsApp(pendingPairNumber); }, 6000);
                 }
@@ -479,7 +403,6 @@ async function connectWhatsApp(phoneNumber = null) {
         });
     } catch (err) {
         console.error('Erro connectWhatsApp:', err);
-        await bot.telegram.sendMessage(ADMIN_CHAT_ID, '❌ Erro na conexão: ' + err.message);
     }
 }
 
@@ -509,21 +432,16 @@ app.post('/webhook/mercadopago', async (req, res) => {
         const secret = st.settings.webhookSecret || '';
         if (secret) {
             const provided = req.query.secret || req.body?.secret || req.headers['x-webhook-secret'];
-            if (String(provided || '') !== String(secret)) {
-                return res.status(401).json({ error: 'invalid secret' });
-            }
+            if (String(provided || '') !== String(secret)) return res.status(401).json({ error: 'invalid secret' });
         }
         const paymentId = req.body?.data?.id || req.query?.['data.id'] || req.body?.id;
         if (paymentId && st.settings.pixToken) {
             const p = (st.payments || []).find(x => String(x.id) === String(paymentId));
             if (p && p.real) {
                 const r = await axios.get('https://api.mercadopago.com/v1/payments/' + paymentId, {
-                    headers: { Authorization: 'Bearer ' + st.settings.pixToken },
-                    timeout: 10000
+                    headers: { Authorization: 'Bearer ' + st.settings.pixToken }, timeout: 10000
                 });
-                if (r.data?.status === 'approved') {
-                    await pixService.approvePayment(paymentId, waBridge.sendText, bot.telegram);
-                }
+                if (r.data?.status === 'approved') await pixService.approvePayment(paymentId, waBridge.sendText, bot.telegram);
             }
         }
         res.sendStatus(200);
@@ -535,17 +453,13 @@ app.listen(PORT, () => console.log('Servidor na porta ' + PORT));
 (async () => {
     await db.initDB();
     await bot.launch();
-    console.log('Bot Telegram + Painéis 1, 2, 3 e 4 iniciados.');
+    console.log('Bot completo iniciado.');
 
     pixService.startPixLoop(waBridge.sendText, bot.telegram);
     startCampaignLoop(waBridge);
     startStockMonitor();
     startAutoBackup(bot);
-
-    setInterval(async () => {
-        if (!isConnected) return;
-        try { await checkLowStock(waBridge, bot); } catch (e) {}
-    }, 10 * 60 * 1000);
+    startExpirationMonitor(waBridge);
 
     const st = ensureP4State(db.getState());
     for (const p of st.products || []) {
