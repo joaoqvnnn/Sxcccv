@@ -35,78 +35,53 @@ function normText(s) {
         .replace(/[^a-z0-9]/g, '');
 }
 
-// Mapa padrão de textos de botão → ID interno
 const DEFAULT_MAP = {
-    // Menu principal
     adicionarsaldo: 'main_pix',
-    adicionarsal: 'main_pix',
     recarregar: 'main_pix',
     pix: 'main_pix',
     assinaturaspremium: 'main_catalog',
-    assinatura: 'main_catalog',
     catalogo: 'main_catalog',
     servicos: 'main_catalog',
     verservicos: 'main_catalog',
-    meuservicos: 'main_catalog',
     minhaconta: 'main_account',
     conta: 'main_account',
     perfil: 'main_account',
     areadeassociado: 'main_associate',
     areadoassociado: 'main_associate',
-    associado: 'main_associate',
     associados: 'main_associate',
-    afiliados: 'main_associate',
     contatodosuporte: 'main_support',
     suporte: 'main_support',
     ajuda: 'main_support',
-    // Navegação
     menupprincipal: 'main_menu',
     menuprincipal: 'main_menu',
     voltar: 'main_menu',
-    inicio: 'main_menu',
     menu: 'main_menu',
     proximapagina: 'catalog_next',
     proximo: 'catalog_next',
-    proxima: 'catalog_next',
     paginaanterior: 'catalog_prev',
     anterior: 'catalog_prev',
-    voltarPagina: 'catalog_prev',
-    // PIX
     digitoutrovalor: 'pix_custom',
     outrovalor: 'pix_custom',
-    personalizado: 'pix_custom',
     cancelar: 'cancel_generic',
-    // Produto
     comprar: 'prod_buy',
     confirmarcompra: 'prod_confirm',
     confirmar: 'prod_confirm',
-    cancelarcompra: 'cancel_generic',
     vercredenciais: 'prod_creds',
     ativarproduto: 'prod_activate',
-    ativar: 'prod_activate',
-    // Conta
     minhascompras: 'account_buys',
     compras: 'account_buys',
     resgatarbonus: 'account_bonus',
-    resgatarbônus: 'account_bonus',
     bonus: 'account_bonus',
-    // Associado
     copiarlink: 'copy_ref',
     copiarlinkdeindicacao: 'copy_ref',
-    copiar: 'copy_ref',
-    linkdeindicacao: 'copy_ref',
     convertercomissao: 'assoc_convert',
-    convertercomissão: 'assoc_convert',
     converter: 'assoc_convert',
     confirmarconversao: 'assoc_convert_yes',
     cancelarconversao: 'assoc_convert_no',
-    // Código / termos
     validarcodigo: 'validate_code_btn',
-    validarcódigo: 'validate_code_btn',
     aceitoostermos: 'cred_accept_terms',
     aceitostermos: 'cred_accept_terms',
-    aceito: 'cred_accept_terms',
-    saibamais: null
+    aceito: 'cred_accept_terms'
 };
 
 function resolveButtonFromText(text, st, userNum) {
@@ -125,24 +100,23 @@ function resolveButtonFromText(text, st, userNum) {
         }
     }
 
-    // 2) Mapa padrão (exato)
+    // 2) Mapa padrão exato
     if (DEFAULT_MAP[n] !== undefined) return DEFAULT_MAP[n];
 
-    // 3) Mapa padrão (parcial)
+    // 3) Mapa padrão parcial
     for (const k of Object.keys(DEFAULT_MAP)) {
-        if (!k) continue;
         if (n === k || n.includes(k) || k.includes(n)) {
             if (DEFAULT_MAP[k]) return DEFAULT_MAP[k];
         }
     }
 
-    // 4) Nome de produto (para catálogo)
+    // 4) Nome de produto
     const allProducts = (st.products || []).filter(p => p.active !== false);
     for (const p of allProducts) {
         if (normText(p.name) === n) return 'prod_view_' + p.id;
     }
 
-    // 5) Valores PIX: "PIX R$ 5,00" / "pix 5,00" / "5,00"
+    // 5) Valores PIX
     const mPix = n.match(/pixr(\d+)/);
     if (mPix) return 'pix_val_' + mPix[1];
 
@@ -239,11 +213,11 @@ async function sendMainWelcome(jid, user) {
     }));
     if (!buttons.length) {
         buttons = [
-            { id: 'main_pix', text: '💸 Adicionar Saldo', type: 'reply' },
-            { id: 'main_catalog', text: '💎 Assinaturas Premium', type: 'reply' },
-            { id: 'main_account', text: '👤 Minha Conta', type: 'reply' },
-            { id: 'main_associate', text: '💼 Área de Associado', type: 'reply' },
-            { id: 'main_support', text: '🆘 Contato do Suporte', type: 'reply' }
+            { id: 'btn_add_balance', text: '💸 Adicionar Saldo', type: 'reply' },
+            { id: 'btn_catalog', text: '💎 Assinaturas Premium', type: 'reply' },
+            { id: 'btn_account', text: '👤 Minha Conta', type: 'reply' },
+            { id: 'btn_associate', text: '💼 Área de Associado', type: 'reply' },
+            { id: 'btn_support', text: '🆘 Contato do Suporte', type: 'reply' }
         ];
     }
     try { await deps.waBridge.sendInteractive(jid, { body, buttons }); }
@@ -420,7 +394,7 @@ async function sendProductDetails(jid, user, pid) {
         body,
         buttons: [
             { id: 'prod_buy_' + p.id, text: '🛒 Comprar', type: 'reply' },
-            { id: 'main_pix', text: '💸 Adicionar Saldo', type: 'reply' },
+            { id: 'btn_add_balance', text: '💸 Adicionar Saldo', type: 'reply' },
             { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
         ]
     }).catch(() => deps.waBridge.sendText(jid, body));
@@ -440,7 +414,7 @@ async function confirmProductPurchase(jid, user, pid) {
         return deps.waBridge.sendInteractive(jid, {
             body,
             buttons: [
-                { id: 'main_pix', text: '💸 Adicionar Saldo', type: 'reply' },
+                { id: 'btn_add_balance', text: '💸 Adicionar Saldo', type: 'reply' },
                 { id: 'main_menu', text: '🏠 Menu Principal', type: 'reply' }
             ]
         });
@@ -785,6 +759,26 @@ async function sendSupport(jid, user) {
     }).catch(() => deps.waBridge.sendText(jid, body + '\n' + link));
 }
 
+// ============== NORMALIZAÇÃO DE IDs DE BOTÃO ==============
+function normalizeBtnId(id) {
+    if (!id) return null;
+    const s = String(id).trim();
+    const map = {
+        btn_add_balance: 'main_pix',
+        btn_pix: 'main_pix',
+        btn_catalog: 'main_catalog',
+        btn_premium: 'main_catalog',
+        btn_account: 'main_account',
+        btn_associate: 'main_associate',
+        btn_support: 'main_support',
+        btn_menu: 'main_menu',
+        btn_back: 'main_menu'
+    };
+    if (map[s]) return map[s];
+    return s;
+}
+
+// ============== HANDLER PRINCIPAL ==============
 async function handleMemberMessage(msg, user, btnId) {
     const jid = msg.key.remoteJid;
     const content = deps.normalizeMessageContent(msg.message);
@@ -792,9 +786,12 @@ async function handleMemberMessage(msg, user, btnId) {
     const lower = text.toLowerCase();
     const st = ensureP4State(db.getState());
 
+    // Normaliza ID vindo do painel (btn_add_balance -> main_pix)
+    btnId = normalizeBtnId(btnId);
+
     if (!btnId && text) {
         const resolved = resolveButtonFromText(text, st, user.number);
-        if (resolved) btnId = resolved;
+        if (resolved) btnId = normalizeBtnId(resolved);
     }
 
     if (btnId === 'cred_accept_terms') return await handleCredFlowText(jid, user, 'ACEITO');
