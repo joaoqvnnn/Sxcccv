@@ -1,4 +1,3 @@
-
 const {
     default: makeWASocket,
     useMultiFileAuthState,
@@ -57,26 +56,68 @@ let pendingPairNumber = null;
 let pairingCodeRequested = false;
 let reconnectTimer = null;
 let lastPairingAttempt = 0;
+
 const PAIRING_COOLDOWN_MS = 10 * 60 * 1000;
+
 let metadataCache = {};
 const knownStock = {};
 
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN, { handlerTimeout: 15000 });
 
-bot.catch((err, ctx) => console.error('[TG-ERR]', err?.message || err));
-process.on('uncaughtException', (e) => console.error('[uncaughtException]', e?.message || e));
-process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?.message || r));
+bot.catch((err, ctx) =>
+    console.error('[TG-ERR]', err?.message || err)
+);
+
+process.on('uncaughtException', (e) =>
+    console.error('[uncaughtException]', e?.message || e)
+);
+
+process.on('unhandledRejection', (r) =>
+    console.error('[unhandledRejection]', r?.message || r)
+);
+
+// ---- NOTIFICAÇÃO SEGURA DO ADMIN ----
+async function notifyAdmin(message, options = {}) {
+    if (!ADMIN_CHAT_ID) {
+        console.error('[TG-NOTIFY] ADMIN_CHAT_ID não configurado.');
+        return false;
+    }
+
+    try {
+        await bot.telegram.sendMessage(
+            ADMIN_CHAT_ID,
+            message,
+            options
+        );
+
+        return true;
+    } catch (err) {
+        console.error(
+            '[TG-NOTIFY-ERROR]',
+            err?.message || err
+        );
+
+        return false;
+    }
+}
 
 // ---- UTILITÁRIOS ----
 function cleanNumber(raw) {
-    return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+    return String(raw || '')
+        .split('@')[0]
+        .split(':')[0]
+        .replace(/\D/g, '');
 }
 
 function jidOf(input) {
     const s = String(input || '');
-    return s.includes('@') ? s : s.replace(/\D/g, '') + '@s.whatsapp.net';
+
+    return s.includes('@')
+        ? s
+        : s.replace(/\D/g, '') + '@s.whatsapp.net';
 }
 
+// Desembrulha TODOS os envelopes possíveis
 function unwrapMessage(m) {
     let msg = m;
     let guard = 0;
@@ -131,16 +172,27 @@ function getBizNode() {
         attrs: {},
         content: [{
             tag: 'interactive',
-            attrs: { type: 'native_flow', v: '1' },
+            attrs: {
+                type: 'native_flow',
+                v: '1'
+            },
             content: [{
                 tag: 'native_flow',
-                attrs: { name: 'mixed', v: '9' }
+                attrs: {
+                    name: 'mixed',
+                    v: '9'
+                }
             }]
         }]
     };
 }
 
-function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
+function buildInteractive({
+    body,
+    footer = '',
+    title = '',
+    buttons = []
+}) {
     const nativeButtons = buttons.map(b => {
         if (b.type === 'url' || b.type === 'cta_url') {
             return {
@@ -193,7 +245,12 @@ function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
         }
     });
 
-    if (title) msg.header = { title, hasMediaAttachment: false };
+    if (title) {
+        msg.header = {
+            title,
+            hasMediaAttachment: false
+        };
+    }
 
     return msg;
 }
@@ -229,6 +286,7 @@ async function sendWaInteractive(jid, opts) {
 
 function extractButtonId(msg) {
     const m = unwrapMessage(msg.message);
+
     if (!m) return null;
 
     if (m.buttonsResponseMessage?.selectedButtonId) {
@@ -250,8 +308,14 @@ function extractButtonId(msg) {
         if (pj) {
             try {
                 const p = JSON.parse(pj);
-                const id = p.id || p.selected_id || p.buttonId ||
-                    p.button_id || p.selectedId || p.value;
+
+                const id =
+                    p.id ||
+                    p.selected_id ||
+                    p.buttonId ||
+                    p.button_id ||
+                    p.selectedId ||
+                    p.value;
 
                 if (id) return String(id);
             } catch (e) {}
@@ -280,9 +344,11 @@ function participantIds(p) {
 
     if (typeof p === 'string') {
         const s = p.toLowerCase();
+
         set.add(s);
 
         const n = cleanNumber(s);
+
         if (n) set.add(n);
 
         return set;
@@ -292,9 +358,11 @@ function participantIds(p) {
         .filter(Boolean)
         .forEach(raw => {
             const s = String(raw).toLowerCase();
+
             set.add(s);
 
             const n = cleanNumber(s);
+
             if (n) set.add(n);
         });
 
@@ -302,16 +370,24 @@ function participantIds(p) {
 }
 
 async function isNumberInGroup(groupJid, number, force = false) {
-    if (!groupJid || !groupJid.endsWith('@g.us')) return false;
+    if (!groupJid || !groupJid.endsWith('@g.us')) {
+        return false;
+    }
 
     const cached = metadataCache[groupJid];
+
     let participants = null;
 
-    if (!force && cached && Date.now() - cached.timestamp < 3000) {
+    if (
+        !force &&
+        cached &&
+        Date.now() - cached.timestamp < 3000
+    ) {
         participants = cached.participants;
     } else {
         try {
             const meta = await sock.groupMetadata(groupJid);
+
             participants = meta?.participants || [];
 
             metadataCache[groupJid] = {
@@ -344,14 +420,21 @@ const waBridge = {
     }),
 
     sendText: async (target, text) => {
-        if (!sock || !isConnected) throw new Error('WA desconectado');
+        if (!sock || !isConnected) {
+            throw new Error('WA desconectado');
+        }
+
         return sock.sendMessage(jidOf(target), { text });
     },
 
     sendImage: async (target, image, caption) => {
-        if (!sock || !isConnected) throw new Error('WA desconectado');
+        if (!sock || !isConnected) {
+            throw new Error('WA desconectado');
+        }
 
-        const img = Buffer.isBuffer(image) ? image : { url: image };
+        const img = Buffer.isBuffer(image)
+            ? image
+            : { url: image };
 
         return sock.sendMessage(jidOf(target), {
             image: img,
@@ -366,7 +449,9 @@ const waBridge = {
         mimetype = 'application/pdf',
         caption = ''
     ) => {
-        if (!sock || !isConnected) throw new Error('WA desconectado');
+        if (!sock || !isConnected) {
+            throw new Error('WA desconectado');
+        }
 
         return sock.sendMessage(jidOf(target), {
             document: buffer,
@@ -377,30 +462,47 @@ const waBridge = {
     },
 
     sendInteractive: async (target, opts) => {
-        if (!sock || !isConnected) throw new Error('WA desconectado');
+        if (!sock || !isConnected) {
+            throw new Error('WA desconectado');
+        }
+
         return sendWaInteractive(jidOf(target), opts);
     },
 
     sendList: async (target, listObj) => {
-        if (!sock || !isConnected) throw new Error('WA desconectado');
-        return sock.sendMessage(jidOf(target), { list: listObj });
+        if (!sock || !isConnected) {
+            throw new Error('WA desconectado');
+        }
+
+        return sock.sendMessage(jidOf(target), {
+            list: listObj
+        });
     },
 
     sendCarousel: async (target, carousel) => {
         await sendCarouselReal(waBridge, target, carousel);
     },
 
+    // ---- SOLICITAÇÃO DE PAREAMENTO ----
     requestPair: async (phone) => {
-        const now = Date.now();
+        const number = String(phone || '').replace(/\D/g, '');
 
-        if (now - lastPairingAttempt < PAIRING_COOLDOWN_MS) {
+        if (!number) {
+            await notifyAdmin('❌ Informe um número válido para parear o WhatsApp.');
+            return;
+        }
+
+        const now = Date.now();
+        const elapsed = now - lastPairingAttempt;
+
+        if (elapsed < PAIRING_COOLDOWN_MS) {
             const rem = Math.ceil(
-                (PAIRING_COOLDOWN_MS - (now - lastPairingAttempt)) / 60000
+                (PAIRING_COOLDOWN_MS - elapsed) / 60000
             );
 
-            await bot.telegram.sendMessage(
-                ADMIN_CHAT_ID,
-                '⏳ Aguarde ' + rem + ' min antes de parear novamente.'
+            await notifyAdmin(
+                '⏳ Aguarde ' + rem +
+                ' min antes de solicitar outro código de pareamento.'
             );
 
             return;
@@ -409,9 +511,11 @@ const waBridge = {
         lastPairingAttempt = now;
 
         await closeSocket();
-        clearAuthDir();
 
-        pendingPairNumber = String(phone).replace(/\D/g, '');
+        // Não apagamos AUTH_DIR aqui.
+        // Isso evita excluir uma sessão já existente por acidente.
+
+        pendingPairNumber = number;
 
         await connectWhatsApp(pendingPairNumber);
     },
@@ -481,9 +585,12 @@ bot.command('setsmtp', async (ctx) => {
 bot.command('setterms', async (ctx) => {
     if (!isAdmin(ctx)) return;
 
-    const url = ctx.message.text.replace(/^\/setterms\s*/i, '').trim();
+    const url = ctx.message.text
+        .replace(/^\/setterms\s*/i, '')
+        .trim();
 
     const st = ensureP4State(db.getState());
+
     st.settings.termsLink = url;
 
     db.save();
@@ -505,6 +612,7 @@ bot.command('resetuser', async (ctx) => {
     const u = db.getOrCreateUser(num);
 
     u.emailVerified = false;
+
     delete u.email;
     delete u.passwordHash;
 
@@ -529,15 +637,25 @@ memberFlow.initMemberFlow({
     notifyPurchaseInGroup: async () => {}
 });
 
-// ---- DETECÇÃO DE COMANDO DE TESTE ----
+// ---- DETECÇÃO DE COMANDO DE TESTE (para fromMe) ----
 function isTestCommand(text) {
     if (!text) return false;
 
     const t = text.trim().toLowerCase();
 
     if ([
-        'oi', 'olá', 'ola', 'menu', 'start', '/start', '/menu',
-        '/conta', '/compras', '/bonus', '/assoc', '/suporte'
+        'oi',
+        'olá',
+        'ola',
+        'menu',
+        'start',
+        '/start',
+        '/menu',
+        '/conta',
+        '/compras',
+        '/bonus',
+        '/assoc',
+        '/suporte'
     ].includes(t)) {
         return true;
     }
@@ -545,16 +663,18 @@ function isTestCommand(text) {
     return /^\/(pix|cat|p|ver|comprar|confirmar|cancelar|cred|ativar|bonus|ref|converter|suporte)\b/i.test(t);
 }
 
-// ---- HANDLER PRINCIPAL ----
+// ---- HANDLER PRINCIPAL (SEM LOOP) ----
 async function handleIncomingMessage(msg) {
     const jid = msg.key.remoteJid;
 
     if (!jid || jid === 'status@broadcast') return;
 
     const unwrapped = unwrapMessage(msg.message);
+
     if (!unwrapped) return;
 
     const content = normalizeMessageContent(unwrapped);
+
     if (!content) return;
 
     const isGroup = jid.endsWith('@g.us');
@@ -562,13 +682,21 @@ async function handleIncomingMessage(msg) {
 
     let text = '';
 
-    if (content.conversation) text = content.conversation;
-    else if (content.extendedTextMessage?.text) text = content.extendedTextMessage.text;
-    else if (content.buttonsResponseMessage?.selectedDisplayText) text = content.buttonsResponseMessage.selectedDisplayText;
-    else if (content.templateButtonReplyMessage?.selectedDisplayText) text = content.templateButtonReplyMessage.selectedDisplayText;
-    else if (content.listResponseMessage?.title) text = content.listResponseMessage.title;
-    else if (content.interactiveResponseMessage?.body?.text) text = content.interactiveResponseMessage.body.text;
-    else if (content.quickReplyMessage?.text) text = content.quickReplyMessage.text;
+    if (content.conversation) {
+        text = content.conversation;
+    } else if (content.extendedTextMessage?.text) {
+        text = content.extendedTextMessage.text;
+    } else if (content.buttonsResponseMessage?.selectedDisplayText) {
+        text = content.buttonsResponseMessage.selectedDisplayText;
+    } else if (content.templateButtonReplyMessage?.selectedDisplayText) {
+        text = content.templateButtonReplyMessage.selectedDisplayText;
+    } else if (content.listResponseMessage?.title) {
+        text = content.listResponseMessage.title;
+    } else if (content.interactiveResponseMessage?.body?.text) {
+        text = content.interactiveResponseMessage.body.text;
+    } else if (content.quickReplyMessage?.text) {
+        text = content.quickReplyMessage.text;
+    }
 
     text = String(text || '').trim();
 
@@ -579,9 +707,18 @@ async function handleIncomingMessage(msg) {
         cleanNumber(msg.key.remoteJidAlt) ||
         cleanNumber(msg.key.participant);
 
-    if (!number && isGroup) number = cleanNumber(msg.key.participant);
-    if (!number) number = cleanNumber(jid);
-    if (!number && fromMe) number = cleanNumber(sock?.user?.id);
+    if (!number && isGroup) {
+        number = cleanNumber(msg.key.participant);
+    }
+
+    if (!number) {
+        number = cleanNumber(jid);
+    }
+
+    if (!number && fromMe) {
+        number = cleanNumber(sock?.user?.id);
+    }
+
     if (!number) return;
 
     const st = ensureP4State(db.getState());
@@ -590,11 +727,17 @@ async function handleIncomingMessage(msg) {
 
     if (fromMe && !isGroup) {
         const known = !!btnId || isTestCommand(text);
+
         if (!known) return;
     }
 
     if (!btnId && text && text.length <= 40) {
-        const resolved = memberFlow.resolveButtonFromText(text, st, number);
+        const resolved = memberFlow.resolveButtonFromText(
+            text,
+            st,
+            number
+        );
+
         if (resolved) btnId = resolved;
     }
 
@@ -602,7 +745,10 @@ async function handleIncomingMessage(msg) {
         `[IN] jid=${jid} fromMe=${fromMe} isGroup=${isGroup} num=${number} btnId=${btnId || '-'} text="${text.slice(0, 60)}"`
     );
 
-    const user = db.getOrCreateUser(number, msg.pushName || '');
+    const user = db.getOrCreateUser(
+        number,
+        msg.pushName || ''
+    );
 
     if (text && !btnId) {
         try {
@@ -628,7 +774,11 @@ async function handleIncomingMessage(msg) {
             );
         }
     } catch (e) {
-        console.error('[MEMBER-ERR]', e.message, e.stack);
+        console.error(
+            '[MEMBER-ERR]',
+            e.message,
+            e.stack
+        );
     }
 }
 
@@ -668,10 +818,15 @@ async function connectWhatsApp(phoneNumber = null) {
 
     try {
         if (!fs.existsSync(AUTH_DIR)) {
-            fs.mkdirSync(AUTH_DIR, { recursive: true });
+            fs.mkdirSync(AUTH_DIR, {
+                recursive: true
+            });
         }
 
-        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+        const {
+            state,
+            saveCreds
+        } = await useMultiFileAuthState(AUTH_DIR);
 
         let version;
 
@@ -698,6 +853,7 @@ async function connectWhatsApp(phoneNumber = null) {
 
         sock.ev.on('creds.update', saveCreds);
 
+        // Processa apenas mensagens notify
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify') return;
 
@@ -707,18 +863,28 @@ async function connectWhatsApp(phoneNumber = null) {
                 try {
                     await handleIncomingMessage(msg);
                 } catch (e) {
-                    console.error('[MSG-ERR]', e.message, e.stack);
+                    console.error(
+                        '[MSG-ERR]',
+                        e.message,
+                        e.stack
+                    );
                 }
             }
         });
 
+        // Evento de grupo
         sock.ev.on('group-participants.update', async (update) => {
-            const { id: groupJid, participants, action } = update;
+            const {
+                id: groupJid,
+                participants,
+                action
+            } = update;
 
             delete metadataCache[groupJid];
 
             for (const p of participants || []) {
                 const ids = participantIds(p);
+
                 let num = '';
 
                 for (const id of ids) {
@@ -733,32 +899,47 @@ async function connectWhatsApp(phoneNumber = null) {
                 if (!num) continue;
 
                 const targetJid = num + '@s.whatsapp.net';
+
                 const user = db.getOrCreateUser(num);
 
                 if (action === 'add') {
-                    const r = await verifyAllDestinations(sock, num);
+                    const r = await verifyAllDestinations(
+                        sock,
+                        num
+                    );
 
                     if (r.ok) {
                         try {
-                            await memberFlow.sendUnlockedAndWelcome(targetJid, user);
+                            await memberFlow.sendUnlockedAndWelcome(
+                                targetJid,
+                                user
+                            );
                         } catch (e) {}
                     }
                 }
 
                 if (action === 'remove') {
                     try {
-                        await memberFlow.sendLockMessage(targetJid, user);
+                        await memberFlow.sendLockMessage(
+                            targetJid,
+                            user
+                        );
                     } catch (e) {}
                 }
             }
         });
 
+        // ---- EVENTO DE CONEXÃO E PAREAMENTO ----
         sock.ev.on('connection.update', async (update) => {
             if (myGen !== connGeneration) return;
 
-            const { connection, lastDisconnect, qr } = update;
+            const {
+                connection,
+                lastDisconnect,
+                qr
+            } = update;
 
-            // ---- GERAÇÃO DO CÓDIGO DE PAREAMENTO ----
+            // Solicita o código apenas uma vez por conexão
             if (
                 qr &&
                 !pairingCodeRequested &&
@@ -768,77 +949,95 @@ async function connectWhatsApp(phoneNumber = null) {
                 pairingCodeRequested = true;
 
                 try {
-                    const code = await sock.requestPairingCode(pendingPairNumber);
+                    const code = await sock.requestPairingCode(
+                        pendingPairNumber
+                    );
 
-                    await bot.telegram.sendMessage(
-                        ADMIN_CHAT_ID,
-                        '🔑 *Código de Pareamento:* `' + code + '`' +
-                        '\n\nDigite no WhatsApp em *Aparelhos Conectados > Conectar com número de telefone*',
-                        { parse_mode: 'Markdown' }
+                    await notifyAdmin(
+                        '🔑 *Código de Pareamento:* `' +
+                        code +
+                        '`\n\nDigite no WhatsApp em *Aparelhos Conectados > Conectar com número de telefone*',
+                        {
+                            parse_mode: 'Markdown'
+                        }
                     );
 
                 } catch (err) {
-                    const error = String(err?.message || '').toLowerCase();
+                    // Não tenta gerar outro código automaticamente.
+                    // Evita repetir solicitações quando o WhatsApp
+                    // retorna rate-overlimit.
 
-                    console.error('[PAIRING-ERROR]', err);
+                    pairingCodeRequested = true;
 
-                    if (error.includes('rate-overlimit')) {
-                        // Mantém a solicitação bloqueada nesta conexão
-                        // para evitar novas tentativas automáticas.
-                        pairingCodeRequested = true;
+                    const errorMessage = String(
+                        err?.message || err || 'Erro desconhecido'
+                    );
 
-                        await bot.telegram.sendMessage(
-                            ADMIN_CHAT_ID,
-                            '⏳ *LIMITE DE SOLICITAÇÕES ATINGIDO!*\n\n' +
-                            'O WhatsApp limitou temporariamente a geração do código de pareamento.\n\n' +
-                            'Aguarde antes de tentar novamente.'
-                        ).catch(e => {
-                            console.error('[TG-PAIRING-ERROR]', e.message);
-                        });
+                    const isRateLimit =
+                        errorMessage.toLowerCase().includes('rate-overlimit') ||
+                        Number(err?.data) === 429 ||
+                        Number(err?.output?.statusCode) === 429;
 
+                    console.error(
+                        '[PAIRING-ERROR]',
+                        err
+                    );
+
+                    if (isRateLimit) {
+                        await notifyAdmin(
+                            '⚠️ O WhatsApp limitou temporariamente a geração do código de pareamento.\n\n' +
+                            'Não vou repetir a solicitação automaticamente para evitar novas tentativas.\n\n' +
+                            'Aguarde a liberação do WhatsApp antes de tentar novamente.'
+                        );
                     } else {
-                        pairingCodeRequested = false;
-
-                        await bot.telegram.sendMessage(
-                            ADMIN_CHAT_ID,
-                            '❌ Erro ao gerar código: ' +
-                            (err?.message || 'Erro desconhecido')
-                        ).catch(e => {
-                            console.error('[TG-PAIRING-ERROR]', e.message);
-                        });
+                        await notifyAdmin(
+                            '❌ Não foi possível gerar o código de pareamento.\n\n' +
+                            'Erro: ' + errorMessage +
+                            '\n\nNenhuma nova tentativa automática será feita nesta conexão.'
+                        );
                     }
                 }
             }
 
             if (connection === 'open') {
                 isConnected = true;
+
                 pairingCodeRequested = false;
                 pendingPairNumber = null;
 
-                await bot.telegram.sendMessage(
-                    ADMIN_CHAT_ID,
-                    '✅ WhatsApp conectado!\nID: ' + (sock.user?.id || '')
+                await notifyAdmin(
+                    '✅ WhatsApp conectado!\nID: ' +
+                    (sock.user?.id || '')
                 );
             }
 
             if (connection === 'close') {
                 isConnected = false;
 
-                const code = lastDisconnect?.error?.output?.statusCode;
+                const code =
+                    lastDisconnect?.error?.output?.statusCode;
 
-                if (code === DisconnectReason.restartRequired || code === 515) {
+                if (
+                    code === DisconnectReason.restartRequired ||
+                    code === 515
+                ) {
                     reconnectTimer = setTimeout(() => {
                         if (myGen === connGeneration) {
                             connectWhatsApp(null);
                         }
                     }, 1500);
 
-                } else if ([DisconnectReason.loggedOut, 401, 403].includes(code)) {
+                } else if (
+                    [
+                        DisconnectReason.loggedOut,
+                        401,
+                        403
+                    ].includes(code)
+                ) {
                     clearAuthDir();
 
-                    await bot.telegram.sendMessage(
-                        ADMIN_CHAT_ID,
-                        '⚠️ Sessão encerrada. Pareie novamente no painel.'
+                    await notifyAdmin(
+                        '⚠️ Sessão encerrada pelo WhatsApp. Pareie novamente no painel.'
                     );
 
                 } else {
@@ -852,7 +1051,15 @@ async function connectWhatsApp(phoneNumber = null) {
         });
 
     } catch (err) {
-        console.error('Erro connectWhatsApp:', err);
+        console.error(
+            'Erro connectWhatsApp:',
+            err
+        );
+
+        await notifyAdmin(
+            '❌ Erro ao iniciar conexão do WhatsApp: ' +
+            (err?.message || err)
+        );
     }
 }
 
@@ -865,14 +1072,19 @@ function startStockMonitor() {
 
         for (const p of st.products || []) {
             const count = (st.inventory || []).filter(
-                i => String(i.productId) === String(p.id) && !i.sold
+                i =>
+                    String(i.productId) === String(p.id) &&
+                    !i.sold
             ).length;
 
             const prev = knownStock[p.id];
 
             if (prev !== undefined && count > prev) {
                 try {
-                    await memberFlow.sendStockToChannel(p, count);
+                    await memberFlow.sendStockToChannel(
+                        p,
+                        count
+                    );
                 } catch (e) {}
             }
 
@@ -887,7 +1099,9 @@ const app = express();
 app.use(express.json());
 
 app.get('/', (req, res) => {
-    res.send('DOGUINHA STORE rodando. WhatsApp: ' + isConnected);
+    res.send(
+        'DOGUINHA STORE rodando. WhatsApp: ' + isConnected
+    );
 });
 
 app.get('/health', (req, res) => {
@@ -896,7 +1110,9 @@ app.get('/health', (req, res) => {
 
 app.post('/webhook/mercadopago', async (req, res) => {
     try {
-        const st = pixService.ensurePixState(db.getState());
+        const st = pixService.ensurePixState(
+            db.getState()
+        );
 
         const secret = st.settings.webhookSecret || '';
 
@@ -907,7 +1123,9 @@ app.post('/webhook/mercadopago', async (req, res) => {
                 req.headers['x-webhook-secret'];
 
             if (String(provided || '') !== String(secret)) {
-                return res.status(401).json({ error: 'invalid secret' });
+                return res.status(401).json({
+                    error: 'invalid secret'
+                });
             }
         }
 
@@ -936,14 +1154,17 @@ app.post('/webhook/mercadopago', async (req, res) => {
                     await pixService.approvePayment(
                         paymentId,
                         async (num, text) => {
-                            const st2 = ensureP4State(db.getState());
+                            const st2 = ensureP4State(
+                                db.getState()
+                            );
 
                             const botNum = String(
                                 st2.settings.botWhatsAppNumber || ''
                             ).replace(/\D/g, '');
 
                             if (botNum) {
-                                const link = `https://wa.me/${botNum}?text=${encodeURIComponent('/pix')}`;
+                                const link =
+                                    `https://wa.me/${botNum}?text=${encodeURIComponent('/pix')}`;
 
                                 try {
                                     await waBridge.sendInteractive(
@@ -984,17 +1205,23 @@ app.listen(PORT, () => {
 // ---- INICIALIZAÇÃO ----
 (async () => {
     await db.initDB();
+
     await bot.launch();
 
     console.log('Bot completo iniciado.');
 
-    pixService.startPixLoop(waBridge.sendText, bot.telegram);
+    // Loops automáticos
+    pixService.startPixLoop(
+        waBridge.sendText,
+        bot.telegram
+    );
 
     startCampaignLoop(waBridge);
     startStockMonitor();
     startAutoBackup(bot);
     startExpirationMonitor(waBridge);
 
+    // Alerta de estoque baixo a cada 10 min
     setInterval(async () => {
         if (!isConnected) return;
 
@@ -1003,15 +1230,22 @@ app.listen(PORT, () => {
         } catch (e) {}
     }, 10 * 60 * 1000);
 
-    const st = ensureP4State(db.getState());
+    // Snapshot inicial do estoque
+    for (const p of ensureP4State(db.getState()).products || []) {
+        const st = ensureP4State(db.getState());
 
-    for (const p of st.products || []) {
         knownStock[p.id] = (st.inventory || []).filter(
-            i => String(i.productId) === String(p.id) && !i.sold
+            i =>
+                String(i.productId) === String(p.id) &&
+                !i.sold
         ).length;
     }
 
-    const credsFile = path.join(AUTH_DIR, 'creds.json');
+    // Conecta WhatsApp se já existe sessão salva
+    const credsFile = path.join(
+        AUTH_DIR,
+        'creds.json'
+    );
 
     if (fs.existsSync(credsFile)) {
         try {
@@ -1026,5 +1260,10 @@ app.listen(PORT, () => {
     }
 })();
 
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+process.once('SIGINT', () => {
+    bot.stop('SIGINT');
+});
+
+process.once('SIGTERM', () => {
+    bot.stop('SIGTERM');
+});
