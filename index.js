@@ -52,6 +52,24 @@ process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r?
 function cleanNumber(raw) { return String(raw || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
 function jidOf(input) { const s = String(input || ''); return s.includes('@') ? s : s.replace(/\D/g, '') + '@s.whatsapp.net'; }
 
+// Desembrulha deviceSentMessage (fromMe), ephemeral, viewOnce etc.
+function unwrapMessage(m) {
+    let msg = m;
+    let guard = 0;
+    while (msg && guard < 10) {
+        guard++;
+        if (msg.deviceSentMessage?.message) { msg = msg.deviceSentMessage.message; continue; }
+        if (msg.ephemeralMessage?.message) { msg = msg.ephemeralMessage.message; continue; }
+        if (msg.viewOnceMessage?.message) { msg = msg.viewOnceMessage.message; continue; }
+        if (msg.viewOnceMessageV2?.message) { msg = msg.viewOnceMessageV2.message; continue; }
+        if (msg.viewOnceMessageV2Extension?.message) { msg = msg.viewOnceMessageV2Extension.message; continue; }
+        if (msg.documentWithCaptionMessage?.message) { msg = msg.documentWithCaptionMessage.message; continue; }
+        if (msg.editedMessage?.message) { msg = msg.editedMessage.message; continue; }
+        break;
+    }
+    return msg;
+}
+
 function getBizNode() {
     return { tag: 'biz', attrs: {}, content: [{ tag: 'interactive', attrs: { type: 'native_flow', v: '1' }, content: [{ tag: 'native_flow', attrs: { name: 'mixed', v: '9' } }] }] };
 }
@@ -60,6 +78,9 @@ function buildInteractive({ body, footer = '', title = '', buttons = [] }) {
     const nativeButtons = buttons.map(b => {
         if (b.type === 'url' || b.type === 'cta_url') {
             return { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: b.text, url: b.url || b.value, merchant_url: b.url || b.value }) };
+        }
+        if (b.type === 'copy' || b.type === 'cta_copy') {
+            return { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: b.text, copy_code: b.copyCode || b.value || '' }) };
         }
         return { name: 'quick_reply', buttonParamsJson: JSON.stringify({ display_text: b.text, id: b.id || b.value }) };
     });
@@ -80,16 +101,18 @@ async function sendWaInteractive(jid, opts) {
     return { key: { remoteJid: jid, id: msg.key.id, fromMe: true } };
 }
 
+// Extrai ID do botão desembrulhando deviceSentMessage
 function extractButtonId(msg) {
-    let m = msg.message; if (!m) return null;
-    if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
-    if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
-    if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
+    let m = unwrapMessage(msg.message);
+    if (!m) return null;
     if (m.buttonsResponseMessage?.selectedButtonId) return m.buttonsResponseMessage.selectedButtonId;
     if (m.templateButtonReplyMessage?.selectedId) return m.templateButtonReplyMessage.selectedId;
     if (m.listResponseMessage?.singleSelectReply?.selectedRowId) return m.listResponseMessage.singleSelectReply.selectedRowId;
     if (m.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
-        try { const p = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson); return p.id || p.selected_id || p.buttonId || null; } catch (e) {}
+        try {
+            const p = JSON.parse(m.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
+            return p.id || p.selected_id || p.buttonId || p.button_id || null;
+        } catch (e) {}
     }
     return null;
 }
@@ -136,7 +159,6 @@ registerAdminPanel2(bot, waBridge);
 registerAdminPanel3(bot, waBridge);
 registerAdminPanel4(bot, waBridge);
 
-// Comandos administrativos extras
 bot.command('setpdf', async (ctx) => {
     if (!isAdmin(ctx)) return;
     const args = ctx.message.text.replace(/^\/setpdf\s*/i, '').split('|').map(s => s.trim());
@@ -171,11 +193,9 @@ bot.command('resetuser', async (ctx) => {
     const num = ctx.message.text.replace(/^\/resetuser\s*/i, '').replace(/\D/g, '');
     if (!num) return ctx.reply('Use: /resetuser 5544999999999');
     const u = db.getOrCreateUser(num);
-    u.emailVerified = false;
-    delete u.email;
-    delete u.passwordHash;
+    u.emailVerified = false; delete u.email; delete u.passwordHash;
     db.save();
-    await ctx.reply('✅ Usuário resetado. Próximo clique em Ver credenciais vai pedir cadastro de novo.');
+    await ctx.reply('✅ Usuário resetado. Próximo clique em Ver credenciais vai pedir cadastro.');
 });
 
 memberFlow.initMemberFlow({
@@ -189,20 +209,25 @@ memberFlow.initMemberFlow({
 function isTestCommand(text) {
     if (!text) return false;
     const t = text.trim().toLowerCase();
-    if (['oi', 'olá', 'ola', 'menu', 'start', '/start', '/menu'].includes(t)) return true;
-    return /^\/(pix|cat|p|ver|comprar|confirmar|cancelar|cred|ativar|conta|compras|bonus|assoc|suporte)\b/i.test(t);
+    if (['oi', 'olá', 'ola', 'menu', 'start', '/start', '/menu', '/conta', '/compras', '/bonus', '/assoc', '/suporte'].includes(t)) return true;
+    return /^\/(pix|cat|p|ver|comprar|confirmar|cancelar|cred|ativar|bonus|ref|converter|suporte)\b/i.test(t);
 }
 
 async function handleIncomingMessage(msg) {
     const jid = msg.key.remoteJid;
     if (!jid || jid === 'status@broadcast') return;
-    const content = normalizeMessageContent(msg.message);
+
+    // IMPORTANTE: desembrulha deviceSentMessage antes de ler texto/botão
+    const unwrapped = unwrapMessage(msg.message);
+    if (!unwrapped) return;
+
+    const content = normalizeMessageContent(unwrapped);
     if (!content) return;
 
     const isGroup = jid.endsWith('@g.us');
     const fromMe = !!msg.key.fromMe;
     const text = (content.conversation || content.extendedTextMessage?.text || '').trim();
-    const btnId = extractButtonId(msg);
+    const btnIdRaw = extractButtonId(msg);
 
     let number = cleanNumber(msg.key.senderPn) || cleanNumber(msg.key.remoteJidAlt) || cleanNumber(msg.key.participant);
     if (!number && isGroup) number = cleanNumber(msg.key.participant);
@@ -210,13 +235,29 @@ async function handleIncomingMessage(msg) {
     if (!number && fromMe) number = cleanNumber(sock?.user?.id);
     if (!number) return;
 
+    const st = ensureP4State(db.getState());
+    let btnId = btnIdRaw;
+    if (!btnId && text) {
+        const resolved = memberFlow.resolveButtonFromText(text, st, number);
+        if (resolved) btnId = resolved;
+    }
+
     if (isGroup && !fromMe) return;
-    if (fromMe) { if (!isTestCommand(text) && !btnId) return; }
+    if (fromMe) {
+        const okTest = isTestCommand(text) || !!btnId;
+        if (!okTest) return;
+    }
 
     const user = db.getOrCreateUser(number, msg.pushName || '');
     if (text && !btnId) { try { attributeIncomingCode(user, text); } catch (e) {} }
 
-    try { await memberFlow.handleMemberMessage(msg, user, btnId); }
+    // Cria msg "normalizada" com a mensagem desembrulhada para o memberFlow
+    const normalizedMsg = {
+        ...msg,
+        message: unwrapped
+    };
+
+    try { await memberFlow.handleMemberMessage(normalizedMsg, user, btnId); }
     catch (e) { console.error('[MEMBER-ERR]', e.message); }
 }
 
@@ -318,7 +359,7 @@ function startStockMonitor() {
             const count = (st.inventory || []).filter(i => String(i.productId) === String(p.id) && !i.sold).length;
             const prev = knownStock[p.id];
             if (prev !== undefined && count > prev) {
-                try { await notifyStockInChannel(waBridge, p, count); } catch (e) {}
+                try { await memberFlow.sendStockToChannel(p, count); } catch (e) {}
             }
             knownStock[p.id] = count;
         }
@@ -347,7 +388,6 @@ app.post('/webhook/mercadopago', async (req, res) => {
                 });
                 if (r.data?.status === 'approved') {
                     await pixService.approvePayment(paymentId, async (num, text) => {
-                        // Adiciona botão de deep link
                         const st2 = ensureP4State(db.getState());
                         const botNum = String(st2.settings.botWhatsAppNumber || '').replace(/\D/g, '');
                         if (botNum) {
