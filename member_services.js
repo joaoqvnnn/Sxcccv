@@ -6,7 +6,6 @@ const { ensureP4State } = require('./admin_panel_4');
 
 function money(v) { return db.fmtMoney(v); }
 
-// Máscara: 573180771569 -> 573***69
 function maskNumber(num) {
     const clean = String(num || '').replace(/\D/g, '');
     if (clean.length <= 5) return clean;
@@ -29,7 +28,6 @@ function formatDateBR(ts) {
     catch (e) { return '-'; }
 }
 
-// ---- PDF PERSONALIZÁVEL ----
 function generatePurchasesPDF(user, extra = {}) {
     return new Promise((resolve, reject) => {
         try {
@@ -107,7 +105,6 @@ function generatePurchasesPDF(user, extra = {}) {
     });
 }
 
-// ---- E-MAIL SMTP ----
 function getTransport() {
     const st = ensureP4State(db.getState());
     const s = st.settings;
@@ -123,7 +120,7 @@ async function sendEmailWithCode(toEmail, code, storeName) {
     const st = ensureP4State(db.getState());
     const transport = getTransport();
     if (!transport) {
-        console.warn('[EMAIL] SMTP não configurado. Código:', code);
+        console.warn('[EMAIL] SMTP não configurado. Código gerado:', code);
         return { simulated: true, code };
     }
     const from = st.settings.smtpFrom || process.env.SMTP_FROM || transport.options.auth.user;
@@ -170,7 +167,6 @@ async function sendCredentialsEmail(toEmail, user, purchase) {
     return { simulated: false };
 }
 
-// ---- EXPIRAÇÃO: 3 DIAS ANTES + NO DIA ----
 function startExpirationMonitor(waBridge) {
     setInterval(async () => {
         try {
@@ -178,7 +174,7 @@ function startExpirationMonitor(waBridge) {
             const now = Date.now();
             const THREE = 3 * 24 * 60 * 60 * 1000;
             const botNum = String(st.settings.botWhatsAppNumber || '').replace(/\D/g, '');
-            const deepLink = botNum ? `https://wa.me/${botNum}?text=${encodeURIComponent('/pix')}` : '';
+            const deepLink = st.settings.expireDeepLink || (botNum ? `https://wa.me/${botNum}?text=${encodeURIComponent('/pix')}` : '');
 
             for (const p of st.purchases || []) {
                 if (!p.expiresAt) continue;
